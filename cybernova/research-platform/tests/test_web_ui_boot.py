@@ -36,7 +36,7 @@ class WebUIBootTests(unittest.TestCase):
         parsed=Scripts()
         parsed.feed(html)
         self.assertEqual([x.get("src") for x in parsed.starts],
-                         ["/static/markdown.js?v=20261123-semantic-sections-1","/static/app.js?v=20261128-green-activity-2",
+                         ["/static/markdown.js?v=20261123-semantic-sections-1","/static/app.js?v=20261128-intelligence-timeline-3",
                           "/static/model-settings.js?v=20261123-deepseek-controls-1","/static/ux.js?v=20261123-global-design-2"])
         self.assertEqual(parsed.ends,4)
         self.assertEqual(html.count("</script>"),4)
@@ -44,7 +44,7 @@ class WebUIBootTests(unittest.TestCase):
     def test_global_github_design_system_covers_the_research_console(self):
         html=(STATIC/"index.html").read_text(encoding="utf-8")
         design=(STATIC/"design-system.css").read_text(encoding="utf-8")
-        self.assertIn('/static/design-system.css?v=20261128-green-activity-2',html)
+        self.assertIn('/static/design-system.css?v=20261128-intelligence-timeline-3',html)
         self.assertGreater(html.index('/static/design-system.css'),html.index('/static/ux.css'))
         for selector in ('.sidebar','.topbar','.chat-msg.from-user .message-body',
                          '.md-content strong','.md-section--risk','.md-code',
@@ -104,6 +104,47 @@ class WebUIBootTests(unittest.TestCase):
         self.assertIn("answer_without_offer",app)
         self.assertIn("button.dataset.prompt=text",app)
         self.assertIn('"Токены · вход: "+formatTokens(last.input)',app)
+
+    @unittest.skipUnless(shutil.which("node"),"Node.js unavailable")
+    def test_intelligence_timeline_groups_calls_and_marks_observed_changes(self):
+        app=(STATIC/"app.js").read_text(encoding="utf-8")
+        source=app[app.index("function chatElapsed("):app.index("function renderChatActivity(")]
+        script=source+r"""
+const e=(event,seq,at,extra={})=>({event,seq,at,...extra});
+const job={status:"completed",timeline_now:80,elapsed_seconds:80,timeline:[
+ e("model_request_start",1,0),e("model_request_complete",2,2,{duration_ms:2000}),
+ e("agent_tool_requested",3,3,{tool:"browser_navigate",call_ref:"a"}),
+ e("agent_tool_dispatch_start",4,3,{tool:"browser_navigate",call_ref:"a"}),
+ e("agent_tool_dispatch_finish",5,4,{tool:"browser_navigate",call_ref:"a",status:"ok",duration_ms:1000}),
+ e("agent_tool_observed",6,4,{tool:"browser_navigate",call_ref:"a",status:"success"}),
+ e("agent_tool_requested",7,5,{tool:"browser_navigate",call_ref:"b"}),
+ e("agent_tool_dispatch_start",8,5,{tool:"browser_navigate",call_ref:"b"}),
+ e("agent_tool_observed",9,6,{tool:"browser_navigate",call_ref:"b",status:"success"}),
+ e("model_request_start",10,7),e("model_request_complete",11,44,{duration_ms:37000}),
+ e("agent_tool_requested",12,45,{tool:"terminal_run",call_ref:"c"}),
+ e("agent_tool_dispatch_start",13,45,{tool:"terminal_run",call_ref:"c"}),
+ e("agent_tool_observed",14,46,{tool:"terminal_run",call_ref:"c",status:"success"}),
+ e("agent_tool_requested",15,47,{tool:"browser_verify",call_ref:"d"}),
+ e("agent_tool_observed",16,48,{tool:"browser_verify",call_ref:"d",status:"success",verified:false,inconclusive:true}),
+ e("agent_tool_requested",17,49,{tool:"research_state_update",call_ref:"e"}),
+ e("agent_tool_observed",18,50,{tool:"research_state_update",call_ref:"e",status:"success",model_phase:"done",previous_phase:"act",new_findings:2}),
+ e("agent_tool_requested",19,51,{tool:"google_search",call_ref:"f"}),
+ e("agent_tool_observed",20,52,{tool:"google_search",call_ref:"f",status:"failed",is_error:true,error_code:"test_error"})
+]};
+const rows=chatActivityRows(job), nodes=chatMilestones(rows,job);
+const assert=(v,m)=>{if(!v)throw Error(m)};
+assert(rows.length===8,"correlate tool starts/results");
+assert(nodes.filter(n=>n.title==="Смена способа выполнения").length===1,"one observed method transition");
+assert(nodes.some(n=>n.title==="Длительное ожидание модели"),"slow completed model");
+assert(nodes.some(n=>n.title==="Неопределённость результата"),"inconclusive verification");
+assert(nodes.some(n=>n.title==="Модель заявила о завершении"),"declared state");
+assert(nodes.some(n=>n.kind==="issue"),"error");
+assert(nodes.some(n=>n.kind==="group"&&n.rows.some(r=>r.tool==="browser_navigate")),"ordinary repeat retained");
+assert(nodes.every(n=>!n.title.includes("Зацикливание")),"repeat is not a loop");
+assert(new Set(nodes.flatMap(n=>n.rows.map(r=>r.id))).size===rows.length,"no lost rows");
+"""
+        result=subprocess.run(["node","-e",script],capture_output=True,text=True,encoding="utf-8",timeout=20)
+        self.assertEqual(result.returncode,0,result.stderr)
 
     def test_deepseek_controls_are_real_and_contextual(self):
         html=(STATIC/"index.html").read_text(encoding="utf-8")

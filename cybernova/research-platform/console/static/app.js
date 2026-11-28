@@ -683,14 +683,14 @@ function chatElapsed(seconds){
   const n=Math.max(0,Math.floor(seconds||0));
   return [Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(v=>String(v).padStart(2,"0")).join(":");
 }
-// Project the durable, sanitized Runtime event stream; no invented reasoning steps.
+// Project the durable, sanitized Runtime event stream. Never infer inner thoughts.
 function chatActivityRows(job){
   const rows=[], tools=new Map(), attempts=new Map();
   let model=null;
   const now=Number(job.timeline_now)||0;
   const active=["running","stopping"].includes(job.status);
   function add(title,e,kind,detail=""){
-    const row={title,kind,detail,at:e.at,end:null,ms:null,status:"running"};
+    const row={id:String(e.seq??rows.length),title,kind,detail,at:e.at,end:null,ms:null,status:"running",flags:{}};
     rows.push(row);
     return row;
   }
@@ -703,8 +703,11 @@ function chatActivityRows(job){
       case "model_request_start":
         model=add("Запрос модели",e,"model","Ожидание ответа API");break;
       case "provider_tool_response":
-        if(model&&Number.isFinite(e.tool_calls))model.detail=e.finish_reason==="length"?
-          "Исчерпан бюджет генерации":e.tool_calls?"Выбрано инструментов: "+e.tool_calls:"Ответ модели получен";
+        if(model){
+          model.flags.finishReason=e.finish_reason;
+          if(e.finish_reason==="length")model.detail="Исчерпан бюджет генерации";
+          else if(Number.isFinite(e.tool_calls))model.detail=e.tool_calls?"Выбрано инструментов: "+e.tool_calls:"Ответ модели получен";
+        }
         break;
       case "model_request_complete":
       case "model_request_failure":
@@ -712,14 +715,13 @@ function chatActivityRows(job){
         model=null;break;
       case "agent_tool_requested":
       case "agent_tool_dispatch_start":{
-        const key=e.call_ref;
-        if(!key)break;
-        if(!tools.has(key)){
+        if(!e.call_ref)break;
+        if(!tools.has(e.call_ref)){
           const count=(attempts.get(e.tool)||0)+1;attempts.set(e.tool,count);
-          tools.set(key,add(e.tool==="tool_capabilities"?"Поиск инструмента":e.tool||"Инструмент",
-            e,"tool",count>1?"Повторный вызов инструмента · "+count:"Запрошен вызов"));
+          const row=add(e.tool==="tool_capabilities"?"Поиск инструмента":e.tool||"Инструмент",e,"tool");
+          row.tool=e.tool;row.count=count;tools.set(e.call_ref,row);
         }
-        if(e.event==="agent_tool_dispatch_start")tools.get(key).detail+=" · выполнение";
+        if(e.event==="agent_tool_dispatch_start")tools.get(e.call_ref).flags.dispatched=true;
         break;
       }
       case "agent_tool_dispatch_finish":
@@ -730,12 +732,10 @@ function chatActivityRows(job){
         const status=e.status==="not_executed"||e.event==="agent_tool_not_dispatched"?"not_executed":
           e.is_error||e.status==="failed"?"failed":"done";
         finish(row,e,status);
-        if(e.error_code||e.result_code)row.detail+=" · "+(e.error_code||e.result_code);
-        if(e.effect==="unverified_partial_observation")row.detail+=" · Недостаточно данных для проверки";
-        else if(e.effect==="none_observed")row.detail+=" · Изменение не наблюдалось";
-        if(e.change_strategy===true)row.detail+=" · Требуется смена стратегии";
-        if(e.attempts_on_state>1)row.detail+=" · "+(e.effect==="unverified_partial_observation"?
-          "Неполных наблюдений в этом состоянии: ":"Попыток в этом состоянии: ")+e.attempts_on_state;
+        for(const key of ["error_code","result_code","effect","change_strategy","attempts_on_state","verified",
+          "inconclusive","model_phase","previous_phase","new_findings","new_hypotheses","resolved_items","open_items_count","hypotheses_changed"]){
+          if(e[key]!==undefined)row.flags[key]=e[key];
+        }
         break;
       }
       case "agent_tool_selection_failure":{
@@ -750,25 +750,122 @@ function chatActivityRows(job){
   return rows.map(row=>{
     const seconds=Math.max(0,row.ms!==null?row.ms/1000:((row.end??now)-row.at));
     const slow=row.kind==="model"&&seconds>=30;
+    const f=row.flags;
+    if(row.kind==="tool"){
+      row.detail=[f.error_code||f.result_code,
+        f.effect==="unverified_partial_observation"||f.inconclusive?"Неполное наблюдение":"",
+        f.effect==="none_observed"?"Изменение не наблюдалось":"",
+        f.change_strategy?"Рекомендована смена стратегии":"",
+        f.attempts_on_state>1?"Попыток в том же состоянии: "+f.attempts_on_state:""
+      ].filter(Boolean).join(" · ");
+    }
     return {...row,seconds,slow,status:!active&&row.status==="running"?"unknown":row.status};
   });
 }
-function renderChatActivity(panel,job){
-  const rows=chatActivityRows(job);
-  const wasAtBottom=panel.scrollHeight-panel.scrollTop-panel.clientHeight<40;
-  panel.replaceChildren();
-  for(const row of rows){
-    const item=node("div","activity-row"+(row.slow?" activity-slow":""));
-    const description=node("div","activity-description");
-    description.append(node("strong","activity-title",row.slow?"Длительное ожидание модели":row.title),
-      node("div","activity-detail",row.detail||""));
-    const labels={running:"В работе",done:"Готово",failed:"Ошибка",not_executed:"Не выполнено",unknown:"Не подтверждено"};
-    item.append(description,node("span","activity-state",labels[row.status]||row.status),
-      node("span","activity-time",chatElapsed(row.seconds)));
-    panel.append(item);
+function activityMethod(tool){
+  if(tool?.startsWith("browser_"))return "Браузер";
+  if(tool==="terminal_run")return "Терминал";
+  if(["research_source_open","http_get","google_search"].includes(tool))return "Чтение источников";
+  if(tool?.startsWith("desktop_")||tool?.startsWith("computer_"))return "Рабочий стол";
+  return null;
+}
+function chatMilestones(rows,job){
+  const nodes=[];
+  let routine=[],method=null;
+  const phases={explore:"Исследование",act:"Действие",verify:"Проверка",blocked:"Препятствие",done:"Модель заявила о завершении",unknown:"Этап не определён"};
+  function flush(){
+    if(!routine.length)return;
+    const group=routine;routine=[];
+    const calls=group.filter(x=>x.kind==="tool").length;
+    const models=group.filter(x=>x.kind==="model").length;
+    nodes.push({id:"group-"+group[0].id,kind:"group",title:"Технические действия",detail:calls+" вызовов · "+models+" запросов модели",rows:group});
   }
-  panel.hidden=!rows.length;
-  if(wasAtBottom)panel.scrollTop=panel.scrollHeight;
+  function mark(row,title,detail="",kind="point"){
+    flush();nodes.push({id:"point-"+row.id+"-"+title,kind,title,detail,rows:[row]});
+  }
+  for(const row of rows){
+    const f=row.flags;
+    const next=activityMethod(row.tool);
+    // A completed tool dispatch in a different family is observable. It is
+    // not evidence of a particular thought, or proof of successful adaptation.
+    if(next&&f.dispatched&&row.status==="done"){
+      if(method&&next!==method)mark(row,"Смена способа выполнения",method+" → "+next+" · "+row.tool);
+      else if(!method)mark(row,"Начало инструментальной работы",next+" · "+row.tool);
+      method=next;
+    }
+    if(row.status==="failed"||row.status==="not_executed"){
+      mark(row,row.kind==="model"?"Ошибка запроса модели":row.status==="not_executed"?"Действие не выполнено":"Препятствие",
+        row.title+(row.detail?" · "+row.detail:""),"issue");
+    }else if(row.slow){
+      mark(row,"Длительное ожидание модели",chatElapsed(row.seconds)+(row.status==="running"?" · ответ ещё не получен":" · завершено"),"attention");
+    }else if(f.finishReason==="length"||f.finishReason==="insufficient_system_resource"){
+      mark(row,"Генерация ограничена",f.finishReason,"issue");
+    }else if(f.change_strategy){
+      mark(row,"Нужен другой подход",row.title+" · Runtime рекомендует сменить стратегию","attention");
+    }else if(f.inconclusive||f.effect==="unverified_partial_observation"||f.effect==="none_observed"||f.verified===false){
+      mark(row,"Неопределённость результата",row.title+" · "+(row.detail||"Проверка не подтвердила ожидаемое состояние"),"attention");
+    }else if(f.verified===true){
+      mark(row,"Состояние подтверждено",row.title);
+    }else if(row.tool==="research_state_update"&&row.status==="done"&&
+      (f.model_phase!==f.previous_phase||f.new_findings||f.hypotheses_changed||f.resolved_items)){
+      const info=[f.new_findings?f.new_findings+" новых выводов":"",
+        f.hypotheses_changed?"Гипотезы обновлены":"",
+        f.resolved_items?f.resolved_items+" вопросов закрыто":"",
+        f.open_items_count?f.open_items_count+" открытых вопросов":""].filter(Boolean);
+      mark(row,phases[f.model_phase]||"Обновление исследования",["Сообщено моделью",...info].join(" · "));
+    }else if(row.status==="running"){
+      mark(row,row.kind==="model"?"Ожидание ответа модели":row.title,chatElapsed(row.seconds),"live");
+    }else{
+      // If the operation already anchors a method transition, do not repeat it in a group.
+      if(!nodes.some(n=>n.rows?.[0]===row&&n.kind!=="group"))routine.push(row);
+    }
+  }
+  flush();
+  if(rows.length&&!["running","stopping"].includes(job.status)){
+    const labels={completed:"Задание завершено",partial:"Частичный результат",stopped:"Остановлено",interrupted:"Прервано",blocked:"Ожидается решение",failed:"Задание завершилось с ошибкой"};
+    nodes.push({id:"end",kind:job.status==="completed"?"point":"issue",title:labels[job.status]||job.status,detail:"Статус Runtime · "+chatElapsed(job.elapsed_seconds),rows:[]});
+  }
+  return nodes;
+}
+function renderChatActivity(panel,job){
+  const rows=chatActivityRows(job), nodes=chatMilestones(rows,job);
+  const open=new Set([...panel.querySelectorAll("details[open]")].map(d=>d.dataset.activityId));
+  const wasAtBottom=panel.scrollHeight-panel.scrollTop-panel.clientHeight<40;
+  const oldTop=panel.scrollTop;
+  panel.replaceChildren();
+  const labels={running:"В работе",done:"Готово",failed:"Ошибка",not_executed:"Не выполнено",unknown:"Не подтверждено"};
+  const shell=node("details","activity-shell");shell.dataset.activityId="shell";
+  shell.open=panel.dataset.activityRendered!=="true"||open.has("shell");
+  panel.dataset.activityRendered="true";
+  const head=node("summary","activity-heading");
+  head.append(node("strong","","Ход исследования"),node("span","activity-time",nodes.filter(n=>n.kind!=="group").length+" событий · "+rows.filter(r=>r.kind==="tool").length+" вызовов"));
+  shell.append(head);
+  const list=node("div","activity-list");
+  for(const n of nodes){
+    const item=node("details","activity-node activity-"+n.kind);
+    item.dataset.activityId=n.id;item.open=open.has(n.id);
+    const title=node("summary","activity-node-summary");
+    const desc=node("div","activity-description");
+    desc.append(node("strong","activity-title",n.title));
+    if(n.detail)desc.append(node("div","activity-detail",n.detail));
+    title.append(node("span","activity-dot",n.kind==="issue"?"!":n.kind==="attention"?"?":n.kind==="live"?"…":"·"),desc);
+    item.append(title);
+    if(n.rows.length){
+      const tech=node("div","activity-technical");
+      for(const row of n.rows){
+        const line=node("div","activity-row");
+        const left=node("div","activity-description");
+        left.append(node("span","activity-title",row.title));
+        if(row.detail)left.append(node("div","activity-detail",row.detail));
+        line.append(left,node("span","activity-state",labels[row.status]||row.status),node("span","activity-time",chatElapsed(row.seconds)));
+        tech.append(line);
+      }
+      item.append(tech);
+    }
+    list.append(item);
+  }
+  shell.append(list);panel.append(shell);panel.hidden=!rows.length;
+  panel.scrollTop=wasAtBottom?panel.scrollHeight:oldTop;
 }
 async function pollChatJob(record,pending,accepted=true){
   let failures=0;

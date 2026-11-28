@@ -90,7 +90,10 @@ class ChatJobStore:
         safe = {k:event[k] for k in ("event","tool","status","round","tool_calls") if k in event}
         timeline = dict(safe)
         for key in ("call_ref", "source", "error_code", "result_code", "duration_ms",
-                    "effect", "change_strategy", "attempts_on_state", "is_error", "finish_reason"):
+                    "effect", "change_strategy", "attempts_on_state", "is_error", "finish_reason",
+                    "verified", "inconclusive", "model_phase", "previous_phase",
+                    "new_findings", "new_hypotheses", "resolved_items", "open_items_count",
+                    "hypotheses_changed"):
             if key in event:
                 timeline[key] = event[key]
         now = time.time()

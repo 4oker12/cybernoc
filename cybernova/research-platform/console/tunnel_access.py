@@ -27,7 +27,7 @@ DEFAULT_PORT = 18795
 DEFAULT_SECRET_FILE = "/workspace/cybernova-comm-private/web_access.txt"
 ALLOWED_STATIC = frozenset({"/", "/static/styles.css", "/static/design-system.css",
     "/static/app.js", "/static/markdown.js", "/static/ux.css", "/static/ux.js",
-    "/static/model-settings.js"})
+    "/static/model-settings.js", "/static/variant3.css"})
 ALLOWED_GET = frozenset({
     "/api/status",
     "/api/comm/tasks",

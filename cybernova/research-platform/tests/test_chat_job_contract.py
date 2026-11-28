@@ -42,6 +42,15 @@ class ChatJobContractTests(unittest.TestCase):
         self.assertFalse(restored.claim(run.receipt))
         self.assertEqual(restored.start(run),("interrupted",False))
 
+    def test_every_console_stylesheet_is_allowed_by_gateway(self):
+        import re
+        html=(Path(__file__).resolve().parents[1]/"console"/"static"/"index.html").read_text(encoding="utf-8")
+        paths=re.findall(r'<link rel="stylesheet" href="([^"]+)"',html)
+        self.assertTrue(paths)
+        for path in paths:
+            self.assertTrue(tunnel_access.allowed_path(path,"GET"),path)
+        self.assertFalse(tunnel_access.allowed_path("/static/unknown.css","GET"))
+
     def test_timeline_preserves_order_and_never_stores_raw_payload(self):
         run = server.ChatJobRequest(message="test", receipt=uuid4().hex)
         self.jobs.start(run)
@@ -51,13 +60,17 @@ class ChatJobContractTests(unittest.TestCase):
                                         "call_ref":"a1","arguments":"private"})
         self.jobs.progress(run.receipt, {"event":"agent_tool_observed","tool":"browser_verify",
                                         "call_ref":"a1","change_strategy":True,
-                                        "effect":"unverified_partial_observation","reasoning":"private"})
+                                        "effect":"unverified_partial_observation","reasoning":"private",
+                                        "verified":False,"inconclusive":True,"model_phase":"verify"})
         self.jobs.finish(run.receipt,"completed")
         saved = ChatJobStore(self.store).read(run.receipt)["timeline"]
         self.assertEqual([x["event"] for x in saved], ["model_request_start","model_request_complete",
                          "agent_tool_requested","agent_tool_observed"])
         self.assertEqual(saved[1]["duration_ms"],34000)
         self.assertTrue(saved[-1]["change_strategy"])
+        self.assertTrue(saved[-1]["inconclusive"])
+        self.assertIs(saved[-1]["verified"],False)
+        self.assertEqual(saved[-1]["model_phase"],"verify")
         self.assertNotIn("arguments",saved[2])
         self.assertNotIn("reasoning",saved[3])
         self.assertEqual(saved[2]["call_ref"],saved[3]["call_ref"])

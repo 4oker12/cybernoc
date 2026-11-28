@@ -1540,6 +1540,10 @@ class Agent:
                             )
                             dispatched = True
                             executed += 1
+                            old_phase = progress.phase
+                            old_findings = set(progress.findings)
+                            old_hypotheses = set(progress.hypotheses)
+                            old_open = set(progress.open_items)
                             try:
                                 card = progress.apply_model_update(
                                     phase=args.get("phase"),
@@ -1573,8 +1577,17 @@ class Agent:
                                 "result": event_result,
                             }
                             events.append(safe_event)
-                            diagnostic_event("agent_tool_observed", tool=name, call_ref=call_ref,
-                                             status="failed" if failed else "success", is_error=failed)
+                            diagnostic_event(
+                                "agent_tool_observed", tool=name, call_ref=call_ref,
+                                status="failed" if failed else "success", is_error=failed,
+                                model_phase=progress.phase if not failed else None,
+                                previous_phase=old_phase if not failed else None,
+                                new_findings=len(set(progress.findings)-old_findings) if not failed else None,
+                                new_hypotheses=len(set(progress.hypotheses)-old_hypotheses) if not failed else None,
+                                hypotheses_changed=set(progress.hypotheses)!=old_hypotheses if not failed else None,
+                                resolved_items=len(old_open-set(progress.open_items)) if not failed else None,
+                                open_items_count=len(progress.open_items) if not failed else None,
+                            )
                             if on_tool_event is not None:
                                 on_tool_event(safe_event)
                             context.append({
@@ -1716,6 +1729,9 @@ class Agent:
                         effect=safe_result.get("effect"),
                         change_strategy=safe_result.get("change_strategy") is True,
                         attempts_on_state=safe_result.get("attempts_on_state"),
+                        verified=safe_result.get("verified") if name == "browser_verify" else None,
+                        inconclusive=(bool(safe_result.get("unknown")) and not bool(safe_result.get("failed")))
+                                     if name == "browser_verify" else None,
                     )
                     if (name == "browser_request_protected_input"
                             and safe_result.get("status") == "owner_input_required"):
