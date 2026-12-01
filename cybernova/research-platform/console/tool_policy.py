@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from urllib import parse
 
 MAX_ADVERTISED = 128
+MAX_DISCOVERED = 512  # Internal registry bound, separate from the provider schema budget.
 MAX_ARGUMENT_BYTES = 8192
 MAX_VALUE_LENGTH = 4096
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,79}$")
@@ -32,6 +34,7 @@ REVIEWED_OFFLINE = frozenset({
     "safe_terminal",
     "comm_request_review", "comm_post_progress", "comm_read_dialog",
     "comm_record_evidence",
+    "research_state_update",
     # Coding agent: edits and commits only in a separate Qwen task worktree.
     "dev_workspace", "dev_list", "dev_read", "dev_search",
     "dev_edit", "dev_delete", "dev_move", "dev_diff", "dev_test", "dev_commit",
@@ -39,7 +42,7 @@ REVIEWED_OFFLINE = frozenset({
 })
 REVIEWED_SCOPED = frozenset({
     "http_get", "scoped_dns_resolve", "scoped_tls_inspect",
-    "browser_open", "browser_network",
+    "browser_open", "browser_network_capture",
     # Public read-only web research: Google SERP and one public HTTPS source page.
     "google_search", "research_source_open",
 })
@@ -71,22 +74,27 @@ class ToolPolicyError(ValueError):
     pass
 
 
-def discovered_tools(rows: object) -> list[dict]:
+def discovered_tools(rows: object, *, limit: int = MAX_ADVERTISED) -> list[dict]:
+    """Normalize the full catalog or fail explicitly instead of silently truncating it."""
+    if type(limit) is not int or not 1 <= limit <= MAX_DISCOVERED:
+        raise ToolPolicyError("tool_catalog_invalid_limit")
     if not isinstance(rows, list):
         raise ToolPolicyError("tools/list must be a list")
     found: list[dict] = []
     seen = set()
-    for raw in rows[:MAX_ADVERTISED]:
+    for raw in rows:
         if not isinstance(raw, dict):
             continue
         name = raw.get("name")
         schema = raw.get("inputSchema")
         if not isinstance(name, str) or not NAME_RE.fullmatch(name) or name in seen:
             continue
-        # A callable unreviewed tool must advertise argument shape to enable
-        # even *approved* dispatch. It can still be shown with a fallback.
+        # Discovery and approval revalidation both consume this registry.
+        # Only a declared object contract can make a tool callable.
         if not isinstance(schema, dict) or schema.get("type") != "object":
-            schema = {"type": "object", "properties": {}, "additionalProperties": False}
+            continue
+        if len(found) >= limit:
+            raise ToolPolicyError("tool_catalog_limit_exceeded")
         found.append({
             "name": name,
             "description": str(raw.get("description") or "")[:400],
@@ -130,6 +138,8 @@ def _json_depth(item, depth=0, max_value_length=MAX_VALUE_LENGTH) -> None:
         raise ToolPolicyError("tool_arguments_non_json_value")
     elif isinstance(item, str) and len(item) > max_value_length:
         raise ToolPolicyError("tool_argument_value_too_large")
+    elif isinstance(item, float) and not math.isfinite(item):
+        raise ToolPolicyError("tool_arguments_non_json_value")
 
 
 def validate_dynamic_arguments(raw: object, schema: dict, *,
@@ -203,6 +213,17 @@ HIGH_IMPACT_TOOL_RE = re.compile(
     r"archive.?extract|file.?move|organize)"
 )
 
+TASK_NEGATION_RE = re.compile(
+    r"(?i)(?:\bне\b|\bнет\b|\bнельзя\b|\bзапрещаю\b|\bотмена\b|"
+    r"\bdo\s+not\b|\bdon't\b|\bnever\b|\bdeny\b|\brefuse\b)"
+)
+
+
+def task_explicitly_prohibits_action(user_text: str) -> bool:
+    """Conservatively detect an explicit prohibition before presenting an approval card."""
+    return bool(TASK_NEGATION_RE.search(str(user_text or "")))
+
+
 
 def tool_requires_task_intent(name: str, description: str = "") -> bool:
     """Return true only for tool definitions whose names/descriptions signal a side effect."""
@@ -212,11 +233,7 @@ def tool_requires_task_intent(name: str, description: str = "") -> bool:
 def task_intent_matches(name: str, description: str, user_text: str) -> bool:
     """Check that the current user task directly asks for the high-impact action."""
     text = str(user_text or "")
-    if re.search(
-        r"(?i)(?:\bне\b|\bнет\b|\bнельзя\b|\bзапрещаю\b|\bотмена\b|"
-        r"\bdo\s+not\b|\bdon't\b|\bnever\b|\bdeny\b|\brefuse\b)",
-        text,
-    ):
+    if task_explicitly_prohibits_action(text):
         # A request such as "зарегистрируй аккаунт, не спрашивай меня" is
         # positive registration intent; only negation of the action itself
         # must suppress the submit.
@@ -235,6 +252,14 @@ def task_intent_matches(name: str, description: str, user_text: str) -> bool:
         )
         if not (registration_intent and not registration_negated and benign_owner_prompt):
             return False
+    if name == "browser_register":
+        return bool(re.search(
+            r"(?i)\bregister\b|\bsign\s+up\b|\bcreate\s+(?:a|an|the|one|test)\s+"
+            r"(?:test\s+)?account\b|зарегистрируй|зарегистрировать|создай\s+аккаунт",
+            text,
+        ))
+    if name == "browser_login":
+        return bool(re.search(r"(?i)\b(?:log|sign)\s+in\b|\bauthenticate\b|войти|войди|авториз", text))
     definition = (str(name) + " " + str(description)).casefold()
     groups = (
         (r"(?:delete|remove|destroy|drop|purge|format)", r"(?:удал|delete|remove|destroy|drop|purge|форматир)"),
@@ -291,7 +316,7 @@ def action_description(
     return {
         "tool": name,
         "purpose": ("Задача пользователя: " + objective[:280])
-                   if objective else "Qwen запрашивает инструмент для текущей задачи",
+                   if objective else "Агент запрашивает инструмент для текущей задачи",
         "reason": reason,
         "tool_description": description[:240],
         "arguments": safe_preview(args),

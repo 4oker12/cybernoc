@@ -30,7 +30,7 @@ try:
         MISSION_STATUSES, STEP_STATUSES,
     )
     from .account_vault import AccountVaultError, account_vault
-    from .browser_control import BROWSER_CONTROL_TOOLS, BrowserSession, browser_control_call
+    from .browser_control import APPROVAL_TOOL_NAMES, BROWSER_CONTROL_TOOLS, BrowserSession, browser_control_call
     from .developer_tools import SOURCE
     from .research_web import RESEARCH_WEB_TOOLS, research_web_call
     from .computer_control import COMPUTER_TOOLS, COMPUTER_TOOL_NAMES, computer_control_call
@@ -44,7 +44,7 @@ except ImportError:
         MISSION_STATUSES, STEP_STATUSES,
     )
     from account_vault import AccountVaultError, account_vault
-    from browser_control import BROWSER_CONTROL_TOOLS, BrowserSession, browser_control_call
+    from browser_control import APPROVAL_TOOL_NAMES, BROWSER_CONTROL_TOOLS, BrowserSession, browser_control_call
     from developer_tools import SOURCE
     from research_web import RESEARCH_WEB_TOOLS, research_web_call
     from computer_control import COMPUTER_TOOLS, COMPUTER_TOOL_NAMES, computer_control_call
@@ -54,9 +54,9 @@ except ImportError:
 
 
 try:
-    from .diagnostics import event as diagnostic_event, failure as diagnostic_failure
+    from .diagnostics import event as diagnostic_event, failure as diagnostic_failure, tool_outcome
 except ImportError:
-    from diagnostics import event as diagnostic_event, failure as diagnostic_failure
+    from diagnostics import event as diagnostic_event, failure as diagnostic_failure, tool_outcome
 
 MAX_TOOL_OUTPUT_CHARS = 50000
 MAX_TERMINAL_COMMAND_CHARS = 20000
@@ -182,6 +182,185 @@ def filter_tool_rows(rows, groups=None) -> list[dict]:
     return [row for row in safe_rows if tool_group_for_name(row["name"]) in selected]
 
 
+# Routing chooses capabilities; dispatch still enforces the existing policy.
+_ROUTE_HINTS = {
+    "browser": r"браузер|хром|страниц|сайт|ссылк|вкладк|интерфейс|зависан|browser|chrome|https?://|html|\bdom\b|\bh1\b",
+    "computer": r"компьютер|ноутбук|локальн.{0,12}файл|папк|процесс|служб|диск|окн[оа]|памят|windows|desktop|computer|defender|cpu|ram",
+    "terminal": r"терминал|powershell|\bcmd\b|\bshell\b|\bterminal(?:_run|_status)?\b|консол|выполни команду|запусти команду|\bgit\s+(?:status|diff|log|show|grep|add|commit|push|fetch|branch|ls-remote)\b",
+    "web": r"интернет|поиск|поищи|найди|знайди|гугл|источник|search|research|web|погод|weather|forecast|прогноз|курс валют|новост|\bcve\b|уязвимост",
+    "network": r"\bdns\b|\btls\b|\bssl\b|\bip\b|\bhttp\b|\bget\b|\bcidr\b|\bcve\b|сеть|сетев|подсет|маршрут|шлюз|network|ping|traceroute",
+    "security": r"security|аудит|безопасност|уязвимост|сканирован",
+    "traffic": r"\bhar\b|трафик|traffic|devtools",
+    "developer": r"git|репозитори|ветк|коммит|исходник|тест|разработ|проект|repository|branch|commit|code|test",
+    "github": r"github|pull request|issue|репозитори|ветк|коммит",
+    "mcp": r"\bmcp\b|tools/list|mcp-сервис",
+}
+_ROUTE_NEGATION = re.compile(
+    r"(?i)(?:\bне\s+(?:используй|вызывай|запускай|подключай|применяй|открывай|выполняй|использовать|вызывать|запускать)"
+    r"|\bбез\b|\bno\b|\b(?:do not|don't|never)\s+(?:use|call|run|execute)|\bwithout\b)"
+    r"\s+(?:инструмент(?:ы|а|ов)?\s+|the\s+|using\s+)?"
+)
+_BROWSER_READ = (
+    "browser_navigate", "browser_snapshot", "browser_read_page", "browser_find_text",
+    "browser_find_controls", "browser_verify",
+    "browser_read_table", "browser_follow_link", "browser_tabs", "browser_new_tab",
+    "browser_switch_tab", "browser_back", "browser_forward", "browser_scroll",
+    "browser_wait", "browser_reload", "browser_screenshot", "browser_open",
+)
+_BROWSER_INTERACT = (
+    "browser_click_button", "browser_fill", "browser_select",
+    "browser_set_checked", "browser_press", "browser_submit", "browser_close_tab",
+    "browser_register", "browser_login",
+)
+_COMPUTER_BASE = (
+    "computer_system_overview", "computer_performance_snapshot", "computer_process_list",
+    "computer_disk_overview", "computer_service_overview", "computer_process_inventory",
+)
+_COMPUTER_CAPABILITIES = (
+    (r"файл|папк|директор|file|folder|directory|архив|archive",
+     ("computer_list_directory", "computer_search_files", "computer_search_everywhere",
+      "computer_read_text_file", "computer_file_hash", "computer_open_folder",
+      "computer_archive_inspect", "computer_archive_extract",
+      "computer_plan_file_organization", "computer_apply_file_organization")),
+    (r"окн|интерфейс|ui\b|desktop|скрин|screenshot|приложен|application",
+     ("computer_ui_windows", "computer_ui_controls", "computer_ui_inputs",
+      "computer_desktop_windows", "computer_desktop_tree", "computer_desktop_prepare",
+      "computer_desktop_act", "computer_screenshot", "computer_open_app",
+      "computer_ui_click", "computer_mouse_click", "computer_mouse_scroll",
+      "computer_keyboard_type", "computer_keyboard_keypress")),
+    (r"defender|антивирус|malware|вирус",
+     ("computer_defender_status", "computer_defender_events",
+      "computer_defender_scan", "computer_defender_scan_status")),
+    (r"программ|пакет|установ|package|install",
+     ("computer_installed_programs", "computer_package_search",
+      "computer_package_details", "computer_package_install")),
+    (r"автозагруз|startup|питани|power", ("computer_startup_items", "computer_power_overview")),
+)
+_DEVELOPER_READ = ("dev_workspace", "dev_list", "dev_read", "dev_search", "dev_diff")
+_DEVELOPER_WRITE = ("dev_edit", "dev_move", "dev_delete", "dev_test", "dev_commit",
+                    "dev_command", "dev_push", "dev_open_pr")
+
+
+def route_model_tool_rows(
+    rows: list[dict], task: str, *, limit: int, selected_groups=None,
+    additional_names=(), priority_names=(),
+) -> list[dict]:
+    """Prefer task-specific tools and deterministic order; retain manual groups.
+
+    Never register a tool absent from the supplied registry or change its
+    schema. Selection is not a grant of authorization.
+    """
+    if type(limit) is not int or limit < 1:
+        return []
+    task = task.casefold()
+    valid = {}
+    for row in rows:
+        if isinstance(row, dict) and isinstance(row.get("name"), str):
+            valid.setdefault(row["name"], row)
+    manual = normalize_tool_groups(selected_groups or [])
+    denied_groups = set()
+    denied_names = set()
+    for neg in _ROUTE_NEGATION.finditer(task):
+        first = re.match(r"[\w.-]+", task[neg.end():])
+        if not first:
+            continue
+        word = first.group(0)
+        denied_names.update(name for name in valid if name.casefold() == word)
+        if re.match(r"^(?:терминал|команд|powershell|cmd|shell|terminal|консол)", word):
+            denied_groups.add("terminal")
+        elif re.match(r"^(?:браузер|browser|chrome|хром)", word):
+            denied_groups.add("browser")
+    exact = [
+        name for name in valid
+        if re.search(r"(?<![\w.-])" + re.escape(name.casefold()) + r"(?![\w.-])", task)
+    ]
+    selected = []
+    seen = set()
+
+    def add(names):
+        for name in names:
+            if name not in valid or name in seen or name in denied_names:
+                continue
+            group = tool_group_for_name(name)
+            if group in denied_groups or (manual and group not in manual):
+                continue
+            if "terminal" in denied_groups and re.search(r"shell|command|terminal|powershell", name, re.I):
+                continue
+            seen.add(name)
+            selected.append(valid[name])
+
+    def group_names(group):
+        return [name for name in valid if tool_group_for_name(name) == group]
+
+    # Explicitly requested schemas must not be clipped by broad group expansion.
+    # All priority names still pass the same deny/manual group checks.
+    add(priority_names)
+    add(exact)
+    # Runtime discoveries can widen the next model request without changing
+    # task authorization. The same group and explicit-denial checks apply.
+    add(additional_names)
+    if manual:
+        for group in manual:
+            add(group_names(group))
+        return selected[:limit]
+
+    # Inventory explicitly asks about the catalog, not a particular action.
+    if re.search(r"доступн\w*\s+инструмент|список\s+инструмент|available\s+tools|list\s+tools|tools/list", task):
+        for group in _ROUTE_HINTS:
+            add(group_names(group))
+        return selected[:limit]
+
+    relevant = [group for group, pattern in _ROUTE_HINTS.items()
+                if group not in denied_groups and re.search(pattern, task)]
+    if (_DOMAIN.search(task) and "browser" not in relevant and "web" not in relevant
+            and "network" not in denied_groups and "network" not in relevant):
+        relevant.append("network")
+    # A named tool alone needs no broad companion bundle.
+    exact_groups = {tool_group_for_name(name) for name in exact}
+    only_names = re.sub(r"[\w.-]+", lambda m: "" if m.group(0) in valid else m.group(0), task)
+    focused_name = bool(exact) and bool(re.fullmatch(
+        r"[\s.,:;!?]*(?:вызови|используй|call|use|invoke)?[\s.,:;!?]*", only_names))
+
+    for group in relevant:
+        if focused_name and group in exact_groups:
+            continue
+        if group == "browser":
+            add(_BROWSER_READ)
+            if re.search(r"клик|нажм|заполни|форм|выбер|войд|логин|регистрац|вход|навед|фокус|двойн.{0,8}клик|submit|click|fill|login|register|interact|\bhover\b|\bfocus\b", task):
+                add(_BROWSER_INTERACT)
+            if re.search(r"devtools|console|network|консол|сетев|трафик|завис|ошиб|не работает|stuck|hang|fail|error", task):
+                add(("browser_console", "browser_network_session", "browser_network_capture"))
+        elif group == "computer":
+            add(_COMPUTER_BASE)
+            for pattern, names in _COMPUTER_CAPABILITIES:
+                if re.search(pattern, task):
+                    add(names)
+        elif group == "terminal":
+            add(("terminal_status", "terminal_run", "safe_terminal"))
+        elif group == "developer":
+            add(_DEVELOPER_READ)
+            if re.search(r"исправ|измени|реализ|добав|напиши|доработ|тест|коммит|push|commit|edit|fix|implement|test", task):
+                add(_DEVELOPER_WRITE)
+        else:
+            add(group_names(group))
+
+    # Custom MCP services are not restricted to a static name allowlist.
+    terms = set(re.findall(r"[a-z][a-z0-9]{2,}", task))
+    for name in group_names("mcp"):
+        if terms.intersection(re.split(r"[_.-]+", name.casefold())):
+            add((name,))
+
+    # Legacy small, remote-only catalogs and unclassified MCP tasks still
+    # support discovery. Never refill a focused browsing/search selection
+    # with unrelated shell or desktop tools.
+    if not selected and not denied_groups and not denied_names:
+        if len(valid) <= 16 and not any(name.startswith(("terminal_", "computer_", "browser_")) for name in valid):
+            add(valid)
+        else:
+            add(group_names("mcp"))
+            add(("computer_system_overview", "local_webui_health", "gateway_status"))
+    return selected[:limit]
+
 def tool_group_summary(tool_names) -> list[dict]:
     names = {name for name in tool_names if isinstance(name, str)}
     counts = {group["id"]: 0 for group in TOOL_GROUPS}
@@ -223,6 +402,40 @@ def _clear_payment_form_for_owner(session):
         return session.clear_payment_form()
     except Exception:
         return {"ok": False, "cleared_fields": []}
+
+
+def _confirm_browser_write(conversation_key, details):
+    if not isinstance(conversation_key, str) or not conversation_key:
+        return False
+    if not isinstance(details, dict):
+        return False
+    method = str(details.get("method") or "UNKNOWN").upper()[:16]
+    request_label = str(details.get("request_label") or (method + " request"))[:120]
+    page_origin = details.get("page_origin")
+    target_origin = details.get("target_origin")
+    action_label = str(details.get("action_label") or "browser action")[:120]
+    resource_type = str(details.get("resource_type") or "other")[:40]
+    purpose = (
+        "Действие «" + action_label + "» инициировало " + resource_type
+        + ": " + request_label + ". Подтверждение разрешает только этот запрос."
+    )[:240]
+    try:
+        pending = owner_input_broker.request_and_wait(
+            conversation_key, purpose, "browser_action_confirmation",
+            request_label, timeout=300, expected_origin=page_origin,
+            action_origin=target_origin, action_button=request_label,
+        )
+        if not pending.get("ok"):
+            return False
+        decision, expected, target, button = owner_input_broker.consume_browser_action_confirmation(
+            conversation_key, pending["request_id"]
+        )
+        return bool(
+            decision and expected == page_origin
+            and target == target_origin and button == request_label
+        )
+    except Exception:
+        return False
 
 
 def extract_user_targets(messages: list[dict]) -> set[str]:
@@ -689,13 +902,33 @@ class BrowserSessionPool:
         return key, selected
 
     def release(self, key: str, entry: dict) -> None:
+        retired = None
         with self._lock:
             current = self._sessions.get(key)
             if current is not entry:
                 return
             current["active"] = max(0, current["active"] - 1)
             current["last_used"] = self._clock()
-            self._sessions.move_to_end(key)
+            if current["active"] == 0 and current.get("close_when_idle"):
+                retired = self._sessions.pop(key)
+            else:
+                self._sessions.move_to_end(key)
+        if retired is not None:
+            self._close_entries([retired])
+
+    def close_conversation(self, conversation_key: str) -> None:
+        key = self._key(conversation_key)
+        retired = None
+        with self._lock:
+            current = self._sessions.get(key)
+            if current is None:
+                return
+            if current["active"] == 0:
+                retired = self._sessions.pop(key)
+            else:
+                current["close_when_idle"] = True
+        if retired is not None:
+            self._close_entries([retired])
 
     def close(self) -> None:
         with self._lock:
@@ -769,13 +1002,13 @@ class GPTToolRuntime:
                              duration_ms=round((time.monotonic() - start) * 1000),
                              error_type=type(exc).__name__)
             raise
-        fields = {"tool": name, "status": "failed" if failed else "ok",
+        fields = {"tool": name, "status": tool_outcome(result, failed),
                   "duration_ms": round((time.monotonic() - start) * 1000)}
         if isinstance(result, dict):
             if type(result.get("http_status")) is int:
                 fields["http_status"] = result["http_status"]
-            if failed:
-                fields["error_type"] = str(result.get("error", "tool_failed")).split(":", 1)[0]
+            if fields["status"] == "failed":
+                fields["error_type"] = "ToolResultError"
         diagnostic_event("tool_call_completed", **fields)
         return result, failed
 
@@ -1042,31 +1275,20 @@ class GPTToolRuntime:
             # Browser operations use their own per-conversation lock and worker
             # thread. They never hold the runtime-wide lock while Playwright runs.
             if name.startswith("browser_"):
-                if name == "browser_submit":
-                    latest_user = ""
-                    for message in reversed(user_messages or []):
-                        if isinstance(message, dict) and message.get("role") == "user":
-                            content = message.get("content")
-                            if isinstance(content, str):
-                                latest_user = content
-                            elif isinstance(content, list):
-                                latest_user = " ".join(
-                                    str(part.get("text") or "") for part in content
-                                    if isinstance(part, dict) and part.get("type") == "text"
-                                )
-                            break
-                    description = str(self.tool_map[name].get("description") or "")
-                    if not task_intent_matches(name, description, latest_user):
-                        return {
-                            "ok": False, "status": "task_intent_required",
-                            "error": "browser_submit_requires_explicit_user_intent",
-                            "message": "Отправка формы не выполнялась: последнее сообщение пользователя должно прямо просить отправить, сохранить, применить или передать эту форму.",
-                        }, True
+                if name in APPROVAL_TOOL_NAMES and (
+                        not isinstance(conversation_key, str) or not conversation_key):
+                    return {
+                        "ok": False, "error": "browser_conversation_required_for_write_approval",
+                    }, True
                 key, entry = self._browser_pool.acquire(conversation_key)
                 try:
                     with entry["call_lock"]:
-                        entry["session"].set_authorized_hosts(authorized_targets or set())
-                        return browser_control_call(name, args, entry["session"])
+                        session = entry["session"]
+                        session.set_authorized_hosts(authorized_targets or set())
+                        setter = getattr(session, "set_write_approval_handler", None)
+                        if callable(setter):
+                            setter(lambda details: _confirm_browser_write(conversation_key, details))
+                        return browser_control_call(name, args, session)
                 finally:
                     self._browser_pool.release(key, entry)
 
@@ -1131,8 +1353,13 @@ class GPTToolRuntime:
                 "error_id": error_id,
             }, True
 
+    def close_conversation(self, conversation_key: str) -> None:
+        self._browser_pool.close_conversation(conversation_key)
+
     def close(self):
         self._browser_pool.close()
+
+
 
 def _browser_profile_path(agent_name: str) -> Path:
     configured = os.environ.get("CYBERNOVA_GPT_BROWSER_PROFILE")

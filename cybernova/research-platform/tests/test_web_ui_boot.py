@@ -36,7 +36,7 @@ class WebUIBootTests(unittest.TestCase):
         parsed=Scripts()
         parsed.feed(html)
         self.assertEqual([x.get("src") for x in parsed.starts],
-                         ["/static/markdown.js?v=20261123-semantic-sections-1","/static/app.js?v=20261123-github-green-primary-1",
+                         ["/static/markdown.js?v=20261123-semantic-sections-1","/static/app.js?v=20261128-intelligence-timeline-3",
                           "/static/model-settings.js?v=20261123-deepseek-controls-1","/static/ux.js?v=20261123-global-design-2"])
         self.assertEqual(parsed.ends,4)
         self.assertEqual(html.count("</script>"),4)
@@ -44,7 +44,7 @@ class WebUIBootTests(unittest.TestCase):
     def test_global_github_design_system_covers_the_research_console(self):
         html=(STATIC/"index.html").read_text(encoding="utf-8")
         design=(STATIC/"design-system.css").read_text(encoding="utf-8")
-        self.assertIn('/static/design-system.css?v=20261123-github-green-primary-1',html)
+        self.assertIn('/static/design-system.css?v=20261128-intelligence-timeline-3',html)
         self.assertGreater(html.index('/static/design-system.css'),html.index('/static/ux.css'))
         for selector in ('.sidebar','.topbar','.chat-msg.from-user .message-body',
                          '.md-content strong','.md-section--risk','.md-code',
@@ -80,7 +80,7 @@ class WebUIBootTests(unittest.TestCase):
         self.assertIn('font-size:20px',css)
         self.assertIn('function resizeComposer()',app)
         self.assertIn('showReviewStatus(pending,result.review)',app)
-        self.assertIn('Grandmaster · NOC / Development',app)
+        self.assertNotIn('Grandmaster · NOC / Development',app)
         self.assertIn(".collab-entry .collab-full .md-content>h2",css)
         self.assertIn("selected ultra-clean editorial style",css)
         self.assertNotIn('id="pasteOutputButton"',html)
@@ -104,6 +104,47 @@ class WebUIBootTests(unittest.TestCase):
         self.assertIn("answer_without_offer",app)
         self.assertIn("button.dataset.prompt=text",app)
         self.assertIn('"Токены · вход: "+formatTokens(last.input)',app)
+
+    @unittest.skipUnless(shutil.which("node"),"Node.js unavailable")
+    def test_intelligence_timeline_groups_calls_and_marks_observed_changes(self):
+        app=(STATIC/"app.js").read_text(encoding="utf-8")
+        source=app[app.index("function chatElapsed("):app.index("function renderChatActivity(")]
+        script=source+r"""
+const e=(event,seq,at,extra={})=>({event,seq,at,...extra});
+const job={status:"completed",timeline_now:80,elapsed_seconds:80,timeline:[
+ e("model_request_start",1,0),e("model_request_complete",2,2,{duration_ms:2000}),
+ e("agent_tool_requested",3,3,{tool:"browser_navigate",call_ref:"a"}),
+ e("agent_tool_dispatch_start",4,3,{tool:"browser_navigate",call_ref:"a"}),
+ e("agent_tool_dispatch_finish",5,4,{tool:"browser_navigate",call_ref:"a",status:"ok",duration_ms:1000}),
+ e("agent_tool_observed",6,4,{tool:"browser_navigate",call_ref:"a",status:"success"}),
+ e("agent_tool_requested",7,5,{tool:"browser_navigate",call_ref:"b"}),
+ e("agent_tool_dispatch_start",8,5,{tool:"browser_navigate",call_ref:"b"}),
+ e("agent_tool_observed",9,6,{tool:"browser_navigate",call_ref:"b",status:"success"}),
+ e("model_request_start",10,7),e("model_request_complete",11,44,{duration_ms:37000}),
+ e("agent_tool_requested",12,45,{tool:"terminal_run",call_ref:"c"}),
+ e("agent_tool_dispatch_start",13,45,{tool:"terminal_run",call_ref:"c"}),
+ e("agent_tool_observed",14,46,{tool:"terminal_run",call_ref:"c",status:"success"}),
+ e("agent_tool_requested",15,47,{tool:"browser_verify",call_ref:"d"}),
+ e("agent_tool_observed",16,48,{tool:"browser_verify",call_ref:"d",status:"success",verified:false,inconclusive:true}),
+ e("agent_tool_requested",17,49,{tool:"research_state_update",call_ref:"e"}),
+ e("agent_tool_observed",18,50,{tool:"research_state_update",call_ref:"e",status:"success",model_phase:"done",previous_phase:"act",new_findings:2}),
+ e("agent_tool_requested",19,51,{tool:"google_search",call_ref:"f"}),
+ e("agent_tool_observed",20,52,{tool:"google_search",call_ref:"f",status:"failed",is_error:true,error_code:"test_error"})
+]};
+const rows=chatActivityRows(job), nodes=chatMilestones(rows,job);
+const assert=(v,m)=>{if(!v)throw Error(m)};
+assert(rows.length===8,"correlate tool starts/results");
+assert(nodes.filter(n=>n.title==="Смена способа выполнения").length===1,"one observed method transition");
+assert(nodes.some(n=>n.title==="Длительное ожидание модели"),"slow completed model");
+assert(nodes.some(n=>n.title==="Неопределённость результата"),"inconclusive verification");
+assert(nodes.some(n=>n.title==="Модель заявила о завершении"),"declared state");
+assert(nodes.some(n=>n.kind==="issue"),"error");
+assert(nodes.some(n=>n.kind==="group"&&n.rows.some(r=>r.tool==="browser_navigate")),"ordinary repeat retained");
+assert(nodes.every(n=>!n.title.includes("Зацикливание")),"repeat is not a loop");
+assert(new Set(nodes.flatMap(n=>n.rows.map(r=>r.id))).size===rows.length,"no lost rows");
+"""
+        result=subprocess.run(["node","-e",script],capture_output=True,text=True,encoding="utf-8",timeout=20)
+        self.assertEqual(result.returncode,0,result.stderr)
 
     def test_deepseek_controls_are_real_and_contextual(self):
         html=(STATIC/"index.html").read_text(encoding="utf-8")
@@ -148,6 +189,7 @@ class Elem {
     };
   }
   addEventListener(type,fn){this.listeners[type]=fn;}
+  querySelectorAll(){return [];}
   setAttribute(){}
   append(...child){this.children.push(...child);}
   appendChild(child){this.children.push(child);return child;}
@@ -214,6 +256,16 @@ if(byId('messages').hidden||!byId('gptMessages').hidden)
 byId('modeCollab').listeners.click();
 if(byId('collabMessages').hidden||!byId('messages').hidden||!byId('gptMessages').hidden)
  throw Error('Collaboration click did not show the two-model transcript');
+byId('modeQwen').listeners.click();
+context.busy(true);
+if(byId('modeCollab').disabled)
+ throw Error('Independent model request wrongly disabled collaboration tab');
+byId('modeCollab').listeners.click();
+if(byId('collabMessages').hidden)
+ throw Error('Could not enter collaboration while regular model is running');
+if(byId('newSession').disabled)
+ throw Error('Collaboration new task was locked by an unrelated model call');
+context.busy(false);
 byId('sidebarCollapse').listeners.click();
 if(byId('sidebarExpand').hidden)
  throw Error('Sidebar could not be collapsed');
@@ -222,6 +274,10 @@ if(!byId('sidebarExpand').hidden)
  throw Error('Sidebar could not be expanded');
 if(typeof byId('collabFinish').listeners.click!=='function')
  throw Error('Finish button not wired');
+for(const id of ['collabPlan','collabWorkRun']){
+ if(typeof byId(id).listeners.click!=='function')
+   throw Error('Work orchestrator button not wired: '+id);
+}
 const largeMessage='Full technical evidence paragraph. '.repeat(25);
 const run={
  task_id:'task_test',goal:'Test',state:'paused',step:10,max_cycles:5,
@@ -242,6 +298,44 @@ if(!excerpt.endsWith('…') || excerpt.length>180)
 detail.open=true;detail.listeners.toggle();
 if(detail.children[1].textContent!==largeMessage)
  throw Error('Expansion lost the full original answer');
+
+context.renderCollabRun({
+ task_id:'task_parallel',goal:'Test',mode:'parallel',state:'active',
+ step:0,max_cycles:5,pause_at:10,next_actor:null,messages:[]
+});
+if(byId('collabWorkPanel').hidden)
+ throw Error('Parallel mode did not show planning panel');
+if(byId('collabPlan').hidden)
+ throw Error('Parallel mode did not offer a planning action');
+context.renderWorkItems('task_parallel',[
+ {item_id:'wi_1',position:0,title:'Audit logs',instructions:'Read safe logs',
+  state:'needs_review',depends_on:[],attempt:1,result:'Observed two events.',review:''},
+ {item_id:'wi_2',position:1,title:'Summary',instructions:'Compare sources',
+  state:'queued',depends_on:['wi_1'],attempt:0,result:'',review:''}
+]);
+if(byId('collabWorkItems').children.length!==2)
+ throw Error('Work item cards were not rendered');
+const first=byId('collabWorkItems').children[0];
+const report=first.children.find(child=>child.className==='collab-work-details' &&
+  child.children[0]?.textContent?.startsWith('Результат DeepSeek'));
+if(!report)throw Error('Work item report must be expandable');
+report.open=true;
+report.listeners.toggle();
+context.renderWorkItems('task_parallel',[
+ {item_id:'wi_1',position:0,title:'Audit logs',instructions:'Read safe logs',
+  state:'accepted',depends_on:[],attempt:1,result:'Observed two events.',review:'Accepted'},
+]);
+const refreshed=byId('collabWorkItems').children[0].children.find(
+  child=>child.className==='collab-work-details'&&
+    child.children[0]?.textContent?.startsWith('Результат DeepSeek'));
+if(!refreshed?.open)throw Error('Expanded work report collapsed after status refresh');
+byId('collabStrategy').value='dialog';
+byId('collabStrategy').listeners.change();
+if(byId('collabCyclesLabel').hidden)throw Error('Dialog must offer cycle selector');
+byId('collabStrategy').value='parallel';
+byId('collabStrategy').listeners.change();
+if(!byId('collabCyclesLabel').hidden)
+ throw Error('Parallel planning must hide unused dialog cycle selector');
 
 """
         run=subprocess.run(["node","-e",script],

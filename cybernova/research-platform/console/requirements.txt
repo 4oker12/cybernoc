@@ -8,6 +8,7 @@ PyJWT>=2.9,<3
 # Patchright is the default Chromium backend; Playwright remains the fallback.
 # Keep both versions pinned and upgrade only after reviewing browser compatibility.
 patchright==1.64.4
+patchright==1.64.4
 playwright==1.65.2
 psutil>=5.9,<8
 pyautogui>=0.9.54,<1; sys_platform == 'win32'

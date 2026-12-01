@@ -62,7 +62,7 @@ def run():
         "computer_file_hash", "computer_list_directory",
         "computer_search_files", "computer_search_everywhere", "computer_ui_windows",
         "browser_navigate", "browser_snapshot", "browser_find_text", "browser_follow_link",
-        "browser_network", "google_search", "research_source_open",
+        "browser_network_session", "google_search", "research_source_open",
     }
     assert required.issubset(catalog), sorted(required - catalog)
     assert "terminal_run" in catalog, "terminal_run must be available in automatic mode"
@@ -167,10 +167,15 @@ def run():
                 "heading_count": len(x.get("headings", [])),
                 "heading_sample": [h.get("text") for h in x.get("headings", [])[:4]],
                 "link_count": x.get("content_stats", {}).get("link_count"),
+                "page_type": x.get("page_type"),
                 "text_chars": len(x.get("visible_text") or ""),
                 "text_sample": (x.get("visible_text") or "")[:160],
             })
-            if snapshot.get("ok") and (not snapshot.get("headings") or not snapshot.get("page_type")):
+            stats = snapshot.get("content_stats") or {}
+            if (snapshot.get("ok") and (
+                    not snapshot.get("headings") or not snapshot.get("page_type")
+                    or not isinstance(stats.get("link_count"), int)
+                    or stats.get("link_count", 0) < 1)):
                 failures.append("browser_snapshot_semantic_map_incomplete")
             found = call("browser_find_text", {
                 "query": "Installation", "max_matches": 3,
@@ -181,16 +186,26 @@ def run():
             })
             if found.get("ok") and not found.get("matches"):
                 failures.append("browser_find_text_expected_phrase_missing")
-            call("browser_network", detail=lambda x: {
+            call("browser_network_session", detail=lambda x: {
                 "events_recorded": len(x.get("events", x.get("network_events", []))),
             })
             links = snapshot.get("links", [])
-            first = next((x for x in links if x.get("kind") in {"external", "document"} and x.get("name")), None)
-            if first and first.get("name"):
-                call("browser_follow_link", {"name": first["name"]})
+            url_counts = {}
+            for item in links:
+                target_url = item.get("url") if isinstance(item, dict) else None
+                if target_url:
+                    url_counts[target_url] = url_counts.get(target_url, 0) + 1
+            first = next((
+                x for x in links
+                if x.get("name") and x.get("url")
+                and x.get("url") != snapshot.get("url")
+                and url_counts.get(x.get("url")) == 1
+            ), None)
+            if first:
+                call("browser_follow_link", {"name": "url:" + first["url"]})
             else:
-                warnings.append("browser_follow_link_no_matching_link")
-                print('{"test":"browser_follow_link","status":"SKIP","reason":"link_unavailable"}')
+                warnings.append("browser_follow_link_no_unique_destination")
+                print('{"test":"browser_follow_link","status":"SKIP","reason":"unique_link_unavailable"}')
 
             call("browser_new_tab", {"url": "https://example.org/"})
             tabs = call("browser_tabs", detail=lambda x: {
@@ -236,15 +251,26 @@ def run():
         page_one = {x.get("url") for x in search_pages.get(1, {}).get("results", [])}
         page_two = {x.get("url") for x in search_pages.get(2, {}).get("results", [])}
         overlap = len(page_one & page_two)
+        pagination_verified = all(
+            search_pages.get(page, {}).get("pagination_verified", True)
+            for page in (1, 2)
+        )
         pagination_ok = bool(page_one and page_two and len(page_two - page_one) > 0)
+        pagination_status = (
+            "UNVERIFIED" if page_one and page_two and not pagination_verified else
+            "PASS" if pagination_ok and first_search_url else
+            "WARN"
+        )
         print(json.dumps({
             "test": "search_pagination_and_open",
-            "status": "PASS" if pagination_ok and first_search_url else "WARN",
+            "status": pagination_status,
+            "provider": search_pages.get(2, {}).get("provider"),
+            "pagination_verified": pagination_verified,
             "page1_results": len(page_one), "page2_results": len(page_two),
             "overlap": overlap, "new_page2_results": len(page_two - page_one),
             "first_result_opened": bool(first_search_url),
         }, ensure_ascii=True))
-        if not pagination_ok:
+        if pagination_verified and not pagination_ok:
             warnings.append("search_pagination_not_distinct")
         from console.research_web import _bing_html_fallback, _bing_rss_fallback
         for provider, fn in (
@@ -317,9 +343,20 @@ def run():
         agent = Agent(model, lambda: StubMCP(), local_tool_runtime=runtime)
         res = agent.run([], "Проверь свой терминал", force_tools=False)
         advertised = {item["function"]["name"] for item in model.advertised_history[0]}
-        review_disables_tools = (len(model.advertised_history) >= 3 and
-                                 model.advertised_history[-1] == [])
-        if (not {"terminal_status", "computer_system_overview", "browser_navigate"}.issubset(advertised)
+        review = res.get("review") or {}
+        review_disables_tools = (
+            review.get("status") != "completed"
+            or (len(model.advertised_history) >= 3 and model.advertised_history[-1] == [])
+        )
+        terminal_results = [event for event in res.get("events", [])
+                            if event.get("type") == "tool_result"
+                            and event.get("name") == "terminal_status"]
+        result_ok = (len(terminal_results) == 1
+                     and not terminal_results[0].get("is_error")
+                     and terminal_results[0].get("result", {}).get("ok") is True)
+        unrelated = any(name.startswith(("browser_", "computer_")) for name in advertised)
+        if (not {"terminal_status", "terminal_run", "tool_capabilities"}.issubset(advertised)
+                or unrelated or not result_ok
                 or res.get("tool_calls") != 1 or not review_disables_tools):
             failures.append("deepseek_shared_tool_dispatch")
             print('{"test":"deepseek_shared_tool_dispatch","status":"FAIL"}')

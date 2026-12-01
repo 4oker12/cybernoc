@@ -7,20 +7,26 @@ content. Do not enable cloud inference for secret or private research material.
 from __future__ import annotations
 
 from collections import deque
+import errno
+import http.client
 import json
 import os
 import re
+import socket
+import time
 from pathlib import Path
 
 try:
-    from .diagnostics import scrub
+    from .diagnostics import scrub, event as diagnostic_event
 except ImportError:
-    from diagnostics import scrub
+    from diagnostics import scrub, event as diagnostic_event
 from urllib import error, parse, request
 
 LOCAL_NAMES = frozenset({"localhost", "127.0.0.1", "::1", "ollama"})
 MAX_RESPONSE_BYTES = 2_000_000
 MAX_IMAGE_DATA_URL_CHARS = 12_000_000
+_LLM_TRANSPORT_MAX_ATTEMPTS = 2
+_LLM_TRANSPORT_RETRY_DELAY_SECONDS = 0.5
 _IMAGE_DATA_URL_RE = re.compile(
     r"^data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$"
 )
@@ -51,6 +57,32 @@ def _provider_error_detail(body: bytes) -> str | None:
             if clean and clean.lower() not in {"none", "null"}:
                 parts.append(key + "=" + clean)
     return "; ".join(parts)[:420] or None
+
+
+def _is_retryable_transport_error(exc: BaseException) -> bool:
+    """Identify transient connection failures; never retry provider/config errors."""
+    if isinstance(exc, (
+        http.client.IncompleteRead,
+        http.client.RemoteDisconnected,
+        TimeoutError,
+        ConnectionError,
+    )):
+        return True
+    if isinstance(exc, error.URLError):
+        reason = exc.reason
+        return isinstance(reason, BaseException) and _is_retryable_transport_error(reason)
+    if isinstance(exc, socket.gaierror):
+        return exc.errno == socket.EAI_AGAIN
+    if isinstance(exc, OSError):
+        return exc.errno in {
+            errno.ECONNABORTED,
+            errno.ECONNREFUSED,
+            errno.ECONNRESET,
+            errno.EHOSTUNREACH,
+            errno.ENETUNREACH,
+            errno.ETIMEDOUT,
+        }
+    return False
 
 
 def provider_name() -> str:
@@ -98,7 +130,34 @@ class _NoRedirect(request.HTTPRedirectHandler):
         raise ModelConfigError("llm_redirect_forbidden")
 
 
-def _normalize_context(messages: list[dict], *, require_reasoning: bool = False) -> list[dict]:
+DEEPSEEK_VISION_MODELS = frozenset({
+    "deepseek-flash", "deepseek-v4-flash-vision-exp",
+})
+
+
+def _normalize_tool_content(content, allow_images: bool):
+    if not isinstance(content, list):
+        return str(content or "")
+    blocks = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text" and isinstance(part.get("text"), str):
+            blocks.append({"type": "text", "text": part["text"]})
+        elif part.get("type") == "image_url":
+            if not allow_images:
+                raise ModelConfigError("active_model_has_no_supported_tool_vision")
+            image = part.get("image_url")
+            url = image.get("url") if isinstance(image, dict) else None
+            if (not isinstance(url, str) or len(url) > MAX_IMAGE_DATA_URL_CHARS
+                    or not _IMAGE_DATA_URL_RE.fullmatch(url)):
+                raise ModelConfigError("invalid_tool_image_payload")
+            blocks.append({"type": "image_url", "image_url": {"url": url, "detail": "high"}})
+    return blocks or ""
+
+
+def _normalize_context(messages: list[dict], *, require_reasoning: bool = False,
+                       allow_tool_images: bool = False) -> list[dict]:
     """Convert internal turns to Chat Completions, guarding DeepSeek Thinking history."""
     output = []
     pending = deque()
@@ -151,7 +210,7 @@ def _normalize_context(messages: list[dict], *, require_reasoning: bool = False)
                 item["reasoning_content"] = message["reasoning_content"]
             if role == "assistant" and message.get("tool_calls"):
                 calls = []
-                for i, call in enumerate(message["tool_calls"][:16]):
+                for i, call in enumerate(message["tool_calls"]):
                     function = call.get("function", {}) if isinstance(call, dict) else {}
                     if not isinstance(function, dict) or not isinstance(function.get("name"), str):
                         continue
@@ -175,7 +234,7 @@ def _normalize_context(messages: list[dict], *, require_reasoning: bool = False)
             if not pending:
                 raise ModelConfigError("orphan_tool_response")
             output.append({"role": "tool", "tool_call_id": pending.popleft(),
-                           "content": str(message.get("content") or "")})
+                           "content": _normalize_tool_content(message.get("content"), allow_tool_images)})
     return output
 
 
@@ -196,6 +255,15 @@ class OpenAICompatibleClient:
             raise ModelConfigError("remote_api_key_required")
         self.transport = transport or self._request
         self.models_transport = models_transport or self._request_models
+
+    @property
+    def supports_vision(self) -> bool:
+        return (parse.urlsplit(self.endpoint).hostname == "api.deepseek.com"
+                and self.model in DEEPSEEK_VISION_MODELS)
+
+    @property
+    def supports_tool_images(self) -> bool:
+        return self.supports_vision
 
     def _request_models(self, url: str) -> dict:
         headers = {"Accept": "application/json"}
@@ -250,29 +318,46 @@ class OpenAICompatibleClient:
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self.api_key:
             headers["Authorization"] = "Bearer " + self.api_key
-        req = request.Request(self.endpoint, data=raw, method="POST", headers=headers)
         opener = request.build_opener(request.ProxyHandler({}), _NoRedirect())
-        try:
-            with opener.open(req, timeout=240) as resp:
-                if resp.status != 200:
-                    raise ModelConfigError("llm_http_" + str(resp.status))
-                content = resp.read(MAX_RESPONSE_BYTES + 1)
-                if len(content) > MAX_RESPONSE_BYTES:
-                    raise ModelConfigError("llm_response_too_large")
-                result = json.loads(content)
-        except error.HTTPError as exc:
-            # Parse only allowlisted error metadata. Never persist the raw body:
-            # compatible providers may echo credentials or request fragments.
+
+        for attempt in range(_LLM_TRANSPORT_MAX_ATTEMPTS):
+            req = request.Request(self.endpoint, data=raw, method="POST", headers=headers)
             try:
-                error_body = exc.read(8192)
-            except Exception:
-                error_body = b""
-            detail = _provider_error_detail(error_body)
-            raise ModelConfigError("llm_http_" + str(exc.code),
-                                   safe_detail=detail) from None
-        except (error.URLError, TimeoutError, OSError, ValueError) as exc:
-            raise ModelConfigError("llm_transport_" + type(exc).__name__) from None
-        return result
+                with opener.open(req, timeout=240) as resp:
+                    if resp.status != 200:
+                        raise ModelConfigError("llm_http_" + str(resp.status))
+                    content = resp.read(MAX_RESPONSE_BYTES + 1)
+            except error.HTTPError as exc:
+                # HTTP responses are provider decisions, not transport retries.
+                # Parse only allowlisted metadata; never persist the raw body.
+                try:
+                    error_body = exc.read(8192)
+                except Exception:
+                    error_body = b""
+                detail = _provider_error_detail(error_body)
+                raise ModelConfigError("llm_http_" + str(exc.code),
+                                       safe_detail=detail) from None
+            except (
+                http.client.IncompleteRead,
+                http.client.RemoteDisconnected,
+                error.URLError,
+                TimeoutError,
+                OSError,
+            ) as exc:
+                if (attempt + 1 < _LLM_TRANSPORT_MAX_ATTEMPTS
+                        and _is_retryable_transport_error(exc)):
+                    time.sleep(_LLM_TRANSPORT_RETRY_DELAY_SECONDS)
+                    continue
+                raise ModelConfigError("llm_transport_" + type(exc).__name__) from None
+
+            if len(content) > MAX_RESPONSE_BYTES:
+                raise ModelConfigError("llm_response_too_large")
+            try:
+                return json.loads(content)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                raise ModelConfigError("llm_response_invalid_json") from None
+
+        raise ModelConfigError("llm_transport_retry_exhausted")
 
     def chat(self, messages: list[dict], tools: list[dict] | None = None,
              *, json_mode: bool = False) -> dict:
@@ -284,14 +369,14 @@ class OpenAICompatibleClient:
         if token_field not in {"max_tokens", "max_completion_tokens"}:
             raise ModelConfigError("invalid_token_parameter")
         # DeepSeek Max can consume its whole 4K output budget in reasoning.
-        # Give Max a larger ceiling only when explicitly selected; all other
-        # modes keep their previous default and explicit budgets always win.
+        # Reserve more output for DeepSeek planning and long tool tasks.
+        # Explicit provider budgets always win; this is per request, not per task.
         deepseek_max = (
             self.model.startswith("deepseek-")
             and os.environ.get("CYBERNOVA_DEEPSEEK_THINKING", "enabled").strip().lower() == "enabled"
             and os.environ.get("CYBERNOVA_DEEPSEEK_REASONING_EFFORT", "high").strip().lower() == "max"
         )
-        default_limit = "32768" if deepseek_max else "4096"
+        default_limit = "32768" if deepseek_max else ("16384" if self.model.startswith("deepseek-") else "4096")
         try:
             max_tokens = int(os.environ.get("CYBERNOVA_LLM_MAX_TOKENS") or default_limit)
         except ValueError:
@@ -309,6 +394,7 @@ class OpenAICompatibleClient:
             "messages": _normalize_context(
                 messages,
                 require_reasoning=bool(tools) and deepseek_model and thinking == "enabled",
+                allow_tool_images=self.supports_tool_images,
             ),
             token_field: max_tokens,
         }
@@ -339,7 +425,11 @@ class OpenAICompatibleClient:
         if not isinstance(message, dict):
             raise ModelConfigError("llm_message_missing")
         calls = []
-        for call in (message.get("tool_calls") or [])[:16]:
+        raw_calls = message.get("tool_calls") or []
+        malformed = not isinstance(raw_calls, list)
+        if malformed:
+            raw_calls = []
+        for call in raw_calls[:16]:
             if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
                 continue
             function = call["function"]
@@ -352,6 +442,15 @@ class OpenAICompatibleClient:
                 "id": str(call.get("id") or ""),
                 "function": {"name": function["name"], "arguments": args},
             })
+        finish = result["choices"][0].get("finish_reason")
+        finish = finish if finish in ("stop", "length", "tool_calls", "content_filter",
+                                      "insufficient_system_resource") else "unknown"
+        diagnostic_event("provider_tool_response", model=self.model,
+                         advertised_count=len(tools or []), raw_tool_calls=len(raw_calls),
+                         tool_calls=len(calls), dropped_tool_calls=len(raw_calls)-len(calls),
+                         finish_reason=finish,
+                         status="partial" if malformed or len(raw_calls) != len(calls)
+                         else "calls" if calls else "no_calls" if tools else "disabled")
         content = message.get("content")
         if isinstance(content, list):
             content = "\n".join(

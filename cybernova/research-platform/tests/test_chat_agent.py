@@ -12,9 +12,10 @@ from console.agent import (
     Agent, _arguments, _allowed_http, _safe_args, _tool_schema,
     BackendError, MCPClient, OllamaClient, BASE_SYSTEM,
     _extract_dsml_calls, _clean_model_answer, _compact_context,
-    _restore_reasoning_history,
+    _restore_reasoning_history, _serialize_tool_result,
 )
 from console.model_providers import OpenAICompatibleClient, ModelConfigError, _normalize_context
+from console.research_progress import ResearchProgress
 
 TOOLS = [
     {"name": "gateway_status", "description": "Status", "inputSchema": {"type": "object", "properties": {}}},
@@ -52,6 +53,7 @@ class FakeOllama:
 class FakeVisionClient(FakeOllama):
     provider = "OpenAI-compatible"
     model = "deepseek-flash"
+    supports_tool_images = True
 
 
 class FakeLocalToolRuntime:
@@ -85,6 +87,30 @@ class FakeLocalToolRuntime:
 
 
 class AgentTests(unittest.TestCase):
+    def test_inconclusive_browser_check_is_not_reported_as_unmet(self):
+        verify = {"name": "browser_verify", "inputSchema": {
+            "type": "object", "properties": {"control": {"type": "string"}},
+        }}
+        for failed, expected in (
+            ([], "declared_done_with_inconclusive_browser_check"),
+            (["url_contains"], "declared_done_with_unmet_browser_check"),
+        ):
+            with self.subTest(failed=failed):
+                mcp = FakeMCP()
+                progress = ResearchProgress(session_key="fixture")
+                model = FakeOllama([calls(("browser_verify", {"control": "Saved"})), {"content": "Checked"}])
+                result = {"ok": True, "verified": False, "unknown": ["control_present"], "failed": failed}
+                with patch.object(mcp, "initialize", return_value=[verify]), patch.object(
+                    mcp, "call", return_value=(result, False)
+                ) as call:
+                    Agent(model, lambda: mcp).run([], "Check the browser for Saved", research_progress=progress)
+                call.assert_called_once_with("browser_verify", {"control": "Saved"})
+                progress.apply_model_update(phase="done")
+                self.assertEqual(progress.completion_status(), expected)
+                self.assertIs(progress.last_browser_check, False if failed else None)
+                progress.set_goal("Check again")
+                self.assertFalse(progress.last_browser_check_inconclusive)
+
     def test_shared_profile_is_provider_neutral_and_contains_project_background(self):
         self.assertIn("ChatGPT в основном проектном чате пользователя", BASE_SYSTEM)
         self.assertIn("локальный исполнитель Cybernova", BASE_SYSTEM)
@@ -208,9 +234,11 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(client.list_models(), ["deepseek-flash"])
         self.assertEqual(urls, ["https://api.deepseek.com/models"])
 
-    def test_deepseek_flash_receives_desktop_screenshot_as_user_image(self):
+    def test_deepseek_flash_receives_desktop_screenshot_as_tool_image(self):
         local = FakeLocalToolRuntime(image=True)
-        first = calls(("computer_system_overview", {}))
+        local.tools[0]["name"] = "computer_screenshot"
+        local.tool_map = {"computer_screenshot": local.tools[0]}
+        first = calls(("computer_screenshot", {}))
         first["reasoning_content"] = "Need the screenshot to inspect the UI."
         lm = FakeVisionClient([
             first,
@@ -224,14 +252,92 @@ class AgentTests(unittest.TestCase):
         user_message = next(
             item for item in lm.prompts[1][0] if item.get("role") == "user"
         )
-        self.assertIsInstance(user_message["content"], list)
-        image_block = next(
-            item for item in user_message["content"] if item.get("type") == "image_url"
+        self.assertIsInstance(user_message["content"], str)
+        tool_message = next(
+            item for item in lm.prompts[1][0] if item.get("role") == "tool"
         )
+        image_block = next(
+            item for item in tool_message["content"] if item.get("type") == "image_url"
+        )
+        self.assertNotIn("_visual_image", tool_message)
         self.assertEqual(image_block["image_url"]["url"], "data:image/png;base64,AAAA")
         self.assertTrue(out["events"][0]["result"]["visual_input"]["forwarded_to_model"])
         self.assertNotIn("image_data_url", json.dumps(out["events"], ensure_ascii=False))
         self.assertNotIn("AAAA", json.dumps(out["events"], ensure_ascii=False))
+
+    def test_native_tool_image_wire_format_and_model_capability(self):
+        captured = {}
+        client = OpenAICompatibleClient(
+            base_url="https://api.deepseek.com", model="deepseek-flash",
+            api_key="sk-test",
+            transport=lambda payload: (captured.update(payload) or
+                {"choices": [{"message": {"content": "ok"}}]}),
+        )
+        self.assertTrue(client.supports_tool_images)
+        messages = [
+            {"role": "user", "content": "Inspect browser"},
+            {"role": "assistant", "content": "", "reasoning_content": "inspect",
+             "tool_calls": [{"id": "call_1", "function": {
+                 "name": "browser_screenshot", "arguments": "{}",
+             }}]},
+            {"role": "tool", "content": [
+                {"type": "text", "text": "viewport"},
+                {"type": "image_url", "image_url": {
+                    "url": "data:image/png;base64,AAAA",
+                }},
+            ]},
+        ]
+        client.chat(messages)
+        tool_message = captured["messages"][2]
+        self.assertEqual(tool_message["tool_call_id"], "call_1")
+        self.assertEqual(tool_message["content"][1]["type"], "image_url")
+        self.assertEqual(tool_message["content"][1]["image_url"]["detail"], "high")
+        self.assertTrue(OpenAICompatibleClient(
+            base_url="https://api.deepseek.com",
+            model="deepseek-v4-flash-vision-exp", api_key="sk-test",
+        ).supports_tool_images)
+        for base_url, model in [
+            ("https://api.deepseek.com", "deepseek-v4-pro"),
+            ("https://example.com", "deepseek-flash"),
+            ("https://api.deepseek.com", "deepseek-v4-flash"),
+        ]:
+            other = OpenAICompatibleClient(
+                base_url=base_url, model=model, api_key="sk-test",
+            )
+            self.assertFalse(other.supports_tool_images)
+            with self.assertRaisesRegex(
+                ModelConfigError, "active_model_has_no_supported_tool_vision",
+            ):
+                other.chat(messages)
+
+    def test_context_keeps_only_latest_screenshot_at_its_tool_turn(self):
+        messages = [{"role": "user", "content": "Inspect"}]
+        for index, image in enumerate(("AAAA", "BBBB")):
+            messages.extend([
+                {"role": "assistant", "tool_calls": [{
+                    "id": str(index), "function": {
+                        "name": "browser_screenshot", "arguments": "{}",
+                    },
+                }]},
+                {"role": "tool", "tool_name": "browser_screenshot",
+                 "content": json.dumps({
+                     "ok": True, "tab": index,
+                     "buttons": [{"id": f"button-{index}", "in_viewport": True}],
+                 }),
+                 "_visual_image": "data:image/png;base64," + image},
+            ])
+        compact = _compact_context(messages)
+        encoded = json.dumps(compact)
+        self.assertNotIn("AAAA", encoded)
+        self.assertNotIn("_visual_image", encoded)
+        self.assertIn("BBBB", encoded)
+        self.assertIsInstance(compact[-1]["content"], list)
+        capture = json.loads(compact[-1]["content"][0]["text"])
+        self.assertEqual(capture["tab"], 1)
+        self.assertEqual(capture["buttons"][0]["id"], "button-1")
+        self.assertEqual(compact[-1]["content"][1]["image_url"]["url"],
+                         "data:image/png;base64,BBBB")
+        self.assertIsInstance(compact[-3]["content"], str)
 
     def test_image_blocks_survive_deepseek_context_normalization(self):
         image = "data:image/jpeg;base64,AAAA"
@@ -489,7 +595,7 @@ class AgentTests(unittest.TestCase):
     def test_unreviewed_high_impact_tool_is_not_run_without_task_intent(self):
         mcp=FakeMCP();lm=FakeOllama([calls(("arbitrary_shell",{"command":"id"})),
                                    {"role":"assistant","content":"Команда не запускалась."}])
-        out=Agent(lm,lambda:mcp).run([],"Покажи краткий статус проекта")
+        out=Agent(lm,lambda:mcp).run([],"Покажи краткий статус проекта", tool_groups=["mcp"])
         self.assertEqual(mcp.calls,[])
         self.assertEqual(out["tool_calls"],0)
         self.assertEqual(out["events"][0]["type"],"task_intent_required")
@@ -619,6 +725,40 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(out["selected_by"],"model_json_fallback")
         self.assertEqual(out["tool_calls"],1)
         self.assertEqual(out["answer"],"CIDR confirmed")
+
+    def test_json_fallback_selection_index_includes_late_catalog_entries(self):
+        class ManyToolMCP(FakeMCP):
+            def initialize(self):
+                schema = {"type": "object", "properties": {}, "required": [],
+                          "additionalProperties": False}
+                return [{
+                    "name": f"late_tool_{index:02d}",
+                    "description": "Read-only diagnostic tool with enough detail to exercise the selection index. " * 3,
+                    "inputSchema": schema,
+                } for index in range(70)]
+
+            def call(self, name, args):
+                self.calls.append((name, args))
+                return {"ok": True, "tool": name}, False
+
+        mcp = ManyToolMCP()
+        lm = FakeOllama([
+            {"role": "assistant", "content": "Draft plan: use late_tool_69 to inspect the requested state."},
+            {"role": "assistant", "content": '{"calls":[{"name":"late_tool_69","arguments":{}}]}'},
+            {"role": "assistant", "content": "Late tool executed."},
+        ])
+        out = Agent(lm, lambda: mcp).run(
+            [], "Use the last available tool", force_tools=True,
+        )
+        selection_messages = lm.prompts[1][0]
+        selection_prompt = selection_messages[0]["content"]
+        self.assertIn("ОБЩИЙ ИНСТРУМЕНТАЛЬНЫЙ СТАНДАРТ CYBERNOVA", selection_prompt)
+        self.assertIn("late_tool_69", selection_prompt)
+        self.assertIn("Draft plan: use late_tool_69", selection_messages[-1]["content"])
+        self.assertIn("не разрешение пользователя", selection_messages[-1]["content"])
+        self.assertEqual(mcp.calls, [("late_tool_69", {})])
+        self.assertEqual(out["selected_by"], "model_json_fallback")
+        self.assertEqual(out["tool_calls"], 1)
 
     def test_invalid_json_fallback_does_not_execute(self):
         mcp=FakeMCP()
@@ -804,40 +944,85 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(answer["review"]["scope"], "routine_read")
         self.assertEqual(answer["events"][0]["result"]["os"], "Windows")
 
-    def test_compact_context_deduplicates_equal_browser_snapshots(self):
+    def test_context_retains_equal_browser_snapshots_as_actual_evidence(self):
         page = {"ok": True, "url": "https://example.com", "title": "Example",
                 "visible_text": "body", "form_fields": [{"label": "Name"}]}
         messages = [{"role": "user", "content": "Read the page"}]
-        for index, result in enumerate((page, {**page, "http_status": 200},
-                                        {**page, "form_fields": [{"label": "Email"}]})):
+        observations = [page, {**page, "http_status": 200},
+                        {**page, "form_fields": [{"label": "Email"}]}]
+        for index, result in enumerate(observations):
             messages.extend([
                 {"role": "assistant", "tool_calls": [{"id": f"call_{index}",
-                  "function": {"name": "browser_snapshot", "arguments": "{}"}}]},
+                 "function": {"name": "browser_snapshot", "arguments": "{}"}}]},
                 {"role": "tool", "tool_name": "browser_snapshot", "content": json.dumps(result)},
             ])
         results = [json.loads(item["content"]) for item in _compact_context(messages)
                    if item["role"] == "tool"]
-        self.assertEqual(results[0], page)
-        self.assertEqual(results[1]["http_status"], 200)
-        self.assertNotIn("visible_text", results[1])
-        self.assertEqual(results[2]["form_fields"], [{"label": "Email"}])
+        self.assertEqual(results, observations)
 
-    def test_compact_context_keeps_recent_tool_pairs_and_bounds_payloads(self):
-        messages = [{"role": "system", "content": "system"}, {"role": "user", "content": "task"}]
-        for index in range(12):
+    def test_large_browser_observation_preserves_all_fields(self):
+        page = {"ok": True, "url": "https://example.com/form", "visible_text": "a" * 6500,
+                "links": [{"name": "Link", "url": "https://example.com/" + "a" * 150}] * 35,
+                "buttons": [{"name": "Continue", "id": "next"}],
+                "form_fields": [{"label": "Name", "id": "name"}]}
+        serialized = _serialize_tool_result("browser_snapshot", page)
+        self.assertEqual(json.loads(serialized), page)
+        messages = [
+            {"role": "user", "content": "Read the form"},
+            {"role": "assistant", "tool_calls": [
+                {"function": {"name": "browser_snapshot", "arguments": "{}"}}]},
+            {"role": "tool", "tool_name": "browser_snapshot", "content": serialized},
+        ]
+        self.assertEqual(json.loads(_compact_context(messages)[-1]["content"]), page)
+
+    def test_context_keeps_all_history_and_tool_pairs(self):
+        messages = [{"role": "system", "content": "system"}]
+        for index in range(20):
+            messages.append({"role": "user", "content": f"history-{index}:" + "h" * 3000})
+            messages.append({"role": "assistant", "content": f"reply-{index}:" + "r" * 3000})
+        messages.append({"role": "user", "content": "task"})
+        for index in range(50):
             call = {"function": {"name": "tool_" + str(index), "arguments": {"index": index}}}
             messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
-            messages.append({"role": "tool", "tool_name": "tool_" + str(index), "content": "x" * 6000})
+            messages.append({"role": "tool", "tool_name": "tool_" + str(index),
+                             "content": "x" * 6000 + f":evidence-{index}"})
         compact = _compact_context(messages)
-        self.assertEqual(sum(len(item.get("tool_calls", [])) for item in compact), 8)
-        tool_results = [item for item in compact if item.get("role") == "tool"]
-        self.assertEqual(len(tool_results), 8)
-        self.assertTrue(all(len(item["content"]) <= 3500 for item in tool_results))
+        self.assertEqual(compact, messages)
         normalized = _normalize_context(compact)
-        self.assertEqual(sum(item.get("role") == "tool" for item in normalized), 8)
-        self.assertTrue(any("tool_0" in item.get("content", "") for item in compact if item.get("role") == "assistant"))
-        self.assertTrue(any("tool_11" in call["function"]["name"]
-                            for item in compact for call in item.get("tool_calls", [])))
+        self.assertEqual(sum(item.get("role") == "tool" for item in normalized), 50)
+        self.assertTrue(normalized[-1]["content"].endswith(":evidence-49"))
+
+    def test_interrupted_batch_preserves_only_completed_protocol_pairs(self):
+        messages = [{"role": "user", "content": "task"},
+                    {"role": "assistant", "tool_calls": [
+                        {"function": {"name": "first", "arguments": "{}"}},
+                        {"function": {"name": "second", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_name": "first", "content": "evidence"}]
+        compact = _compact_context(messages)
+        self.assertEqual(len(compact[1]["tool_calls"]), 1)
+        self.assertEqual(_normalize_context(compact)[-1]["content"], "evidence")
+
+    def test_cognitive_profile_toggle_changes_only_optional_guidance(self):
+        from console.agent_profile import COGNITIVE_METHOD
+        for mode in ("0", "1"):
+            lm = FakeOllama([{"role": "assistant", "content": "Ready"}])
+            with patch.dict("os.environ", {"CYBERNOVA_COGNITIVE_METHOD": mode}):
+                Agent(lm, lambda: FakeMCP()).run([], "Hello", force_tools=False)
+            included = any(item.get("content") == COGNITIVE_METHOD
+                           for item in lm.prompts[0][0])
+            self.assertEqual(included, mode == "1")
+
+    def test_default_run_can_finish_beyond_old_round_and_call_limits(self):
+        runtime = FakeLocalToolRuntime()
+        runtime.tools[0]["name"] = "terminal_status"
+        runtime.tool_map = {"terminal_status": runtime.tools[0]}
+        model = FakeOllama([calls(("terminal_status", {})) for _ in range(130)] +
+                           [{"role": "assistant", "content": "Windows"}])
+        answer = Agent(model, lambda: FakeMCP(), local_tool_runtime=runtime).run(
+            [], "Check terminal status", force_tools=False)
+        self.assertEqual(answer["tool_calls"], 130)
+        self.assertEqual(answer["answer"], "Windows")
+        self.assertEqual(sum(item["role"] == "tool" for item in model.prompts[-1][0]), 130)
 
 
 if __name__=="__main__":

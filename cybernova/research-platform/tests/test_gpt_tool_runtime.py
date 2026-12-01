@@ -22,6 +22,66 @@ from console.computer_control import (
 
 
 class GPTToolRuntimeTests(unittest.TestCase):
+    def test_explicit_schema_discovery_survives_clipping_and_manual_groups(self):
+        from console.gpt_tool_runtime import route_model_tool_rows
+        rows = [{"name": n} for n in ("browser_snapshot", "browser_find_controls",
+                                      "browser_click_button", "terminal_run")]
+        result = route_model_tool_rows(rows, "browser_snapshot", limit=1,
+                                       priority_names=("browser_click_button",))
+        self.assertEqual([r["name"] for r in result], ["browser_click_button"])
+        result = route_model_tool_rows(rows, "browser_snapshot", limit=1,
+                                       selected_groups=["browser"], priority_names=("terminal_run",))
+        self.assertEqual([r["name"] for r in result], ["browser_snapshot"])
+        result = route_model_tool_rows(rows, "без браузера", limit=3,
+                                       priority_names=("browser_click_button",))
+        self.assertNotIn("browser_click_button", [r["name"] for r in result])
+
+    def test_browser_hover_task_routes_existing_interaction_tool(self):
+        from console.gpt_tool_runtime import route_model_tool_rows
+        rows = [{"name": n} for n in ("browser_snapshot", "browser_click_button")]
+        result = route_model_tool_rows(rows, "browser hover over a control", limit=5)
+        self.assertIn("browser_click_button", [r["name"] for r in result])
+
+    def test_browser_sessions_are_isolated_and_retired_per_conversation(self):
+        class FakeBrowser:
+            def __init__(self, *, profile_dir):
+                self.profile_dir = profile_dir
+                self.closed = False
+            def close(self):
+                self.closed = True
+
+        runtime = GPTToolRuntime(browser_session_factory=FakeBrowser)
+        first_key, first = runtime._browser_pool.acquire("deepseek:item-alpha")
+        runtime._browser_pool.release(first_key, first)
+        reused_key, reused = runtime._browser_pool.acquire("deepseek:item-alpha")
+        self.assertIs(first, reused)
+        second_key, second = runtime._browser_pool.acquire("deepseek:item-beta")
+        self.assertIsNot(first, second)
+        self.assertNotEqual(first["profile_dir"], second["profile_dir"])
+        runtime._browser_pool.release(reused_key, reused)
+        runtime._browser_pool.release(second_key, second)
+        runtime.close_conversation("deepseek:item-alpha")
+        self.assertTrue(first["session"].closed)
+        self.assertFalse(second["session"].closed)
+        self.assertEqual(runtime._browser_pool.session_count, 1)
+        runtime.close()
+        self.assertTrue(second["session"].closed)
+
+    def test_browser_conversation_close_waits_for_active_call(self):
+        class FakeBrowser:
+            def __init__(self, *, profile_dir):
+                self.closed = False
+            def close(self):
+                self.closed = True
+
+        runtime = GPTToolRuntime(browser_session_factory=FakeBrowser)
+        key, entry = runtime._browser_pool.acquire("deepseek:item-active")
+        runtime.close_conversation("deepseek:item-active")
+        self.assertFalse(entry["session"].closed)
+        runtime._browser_pool.release(key, entry)
+        self.assertTrue(entry["session"].closed)
+        self.assertEqual(runtime._browser_pool.session_count, 0)
+
     def test_tool_catalog_is_separate_and_includes_intent_gated_submit(self):
         tools = build_tool_catalog()
         names = {item["name"] for item in tools}
@@ -29,7 +89,7 @@ class GPTToolRuntimeTests(unittest.TestCase):
         self.assertIn("terminal_status", names)
         self.assertIn("browser_navigate", names)
         self.assertIn("browser_tabs", names)
-        self.assertIn("browser_network", names)
+        self.assertIn("browser_network_session", names)
         self.assertIn("browser_screenshot", names)
         self.assertIn("google_search", names)
         self.assertIn("research_source_open", names)
@@ -710,11 +770,11 @@ class GPTToolRuntimeTests(unittest.TestCase):
         self.assertTrue(failed)
         self.assertEqual(result["error"], "tool_group_not_enabled")
 
-    def test_unknown_or_unapproved_tools_are_rejected(self):
+    def test_browser_write_without_conversation_cannot_bypass_confirmation(self):
         runtime = GPTToolRuntime()
         result, is_error = runtime.call("browser_submit", {"name": "Submit"})
         self.assertTrue(is_error)
-        self.assertEqual(result["error"], "browser_submit_requires_explicit_user_intent")
+        self.assertEqual(result["error"], "browser_conversation_required_for_write_approval")
 
 
 if __name__ == "__main__":
