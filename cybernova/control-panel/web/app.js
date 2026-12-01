@@ -7,6 +7,43 @@ let token = sessionStorage.getItem('cybernova_panel_token') || 'demo';
 let last = null;
 let polling = false;
 let badAuth = false;
+// --- Harness diagnostics: read-only projection of /api/status.harness ---
+function harnessDash(v){return (v===null||v===undefined||v==='')?'—':v;}
+function renderHarness(h){
+  const state=$('harnessState');
+  if(!state)return;
+  if(!h||typeof h!=='object'){state.textContent='НЕТ ДАННЫХ';state.className='pill';return;}
+  const live=h.available===true;
+  state.textContent=live?'ЖИВОЙ ЖУРНАЛ':'НЕТ ЖУРНАЛА';
+  state.className='pill '+(live?'status-ok':'status-muted');
+  const cat=h.tool_catalog||{};
+  setText('harnessTools',harnessDash(cat.discovered)+' / '+harnessDash(cat.advertised)+' / '+harnessDash(cat.omitted));
+  const ev=h.events||{},er=h.errors||{};
+  setText('harnessEvents',harnessDash(ev.total===undefined?0:ev.total));
+  setText('harnessEventsFoot','записей, прочее: '+harnessDash(ev.other===undefined?0:ev.other));
+  setText('harnessErrors',harnessDash(er.total===undefined?0:er.total));
+  setText('harnessErrorsFoot',(er.total||0)>0?'требуют внимания':'ошибок нет');
+  setText('harnessJournal',live?'OK':'—');
+  setText('harnessJournalFoot',h.reason?String(h.reason):('файлов: '+harnessDash((h.files||[]).length)));
+  const list=$('harnessList');
+  if(!list)return;
+  list.replaceChildren();
+  const rows=[];
+  (er.recent||[]).slice(0,4).forEach(function(e){const c=Object.assign({},e);c.isError=true;rows.push(c);});
+  (ev.recent||[]).slice(0,6).forEach(function(e){if(rows.length<8)rows.push(e);});
+  if(!rows.length){list.append(el('p','empty','Нет записей журнала.'));return;}
+  rows.forEach(function(e){
+    const row=el('div','event-row');
+    row.append(el('i','timeline-point'+(e.isError?' point-red':'')));
+    const box=el('div','event-text');
+    box.append(el('strong','',String(e.event||'event').replace(/_/g,' ').toUpperCase()));
+    box.append(el('span','',fmtDate(e.time)+' · '+(e.isError?'ОШИБКА':'событие')));
+    row.append(box);
+    list.append(row);
+  });
+}
+const harnessBaseRender=render;
+render=function(data){harnessBaseRender(data);try{renderHarness((data||{}).harness);}catch(_e){}};
 function el(tag, cls='', text='') {const n=document.createElement(tag); if(cls)n.className=cls; if(text!==undefined)n.textContent=text; return n;}
 function setText(id,text){$(id).textContent=String(text ?? '—');}
 function fmtDate(v){if(!v)return '—';const d=new Date(typeof v==='number'?v*1000:v);return isNaN(d.valueOf())?'—':d.toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'medium'});}

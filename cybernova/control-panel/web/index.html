@@ -59,6 +59,16 @@
     </section>
     <section class="panel agent-panel" id="agent"><div class="section-head"><div><div class="panel-kicker">ДИАГНОСТИКА</div><h2>Агент разработки</h2><div class="panel-sub">Отдельный от Session Control исполнитель</div></div><span class="pill" id="agentState">—</span></div><div class="agent-strip"><div><span class="agent-caption">ПОСЛЕДНЯЯ ЗАДАЧА</span><b id="agentTask">Нет данных</b></div><div><span class="agent-caption">ТЕКУЩИЙ ЭТАП</span><b id="agentStep">—</b></div><div class="agent-error"><span class="agent-caption">ПОСЛЕДНЯЯ ОШИБКА</span><b id="agentError">—</b></div></div></section>
     <footer><span>CYBERNOVA <i>◈</i> PRIVATE SYSTEM</span><span id="footTime">Данные ещё не загружены</span><span>V0.1.0 / NO EXTERNAL SCANS</span></footer>
+    <section class="panel harness-panel" id="harnessPanel">
+      <div class="section-head"><div><div class="panel-kicker">ДИАГНОСТИКА</div><h2>Harness и активность модели</h2><div class="panel-sub">Только чтение журнала: события, вызовы инструментов, ошибки.</div></div><span class="pill" id="harnessState">НЕТ ДАННЫХ</span></div>
+      <div class="stats">
+        <div class="metric"><div class="metric-head">ИНСТРУМЕНТЫ</div><div class="metric-value metric-label" id="harnessTools">—</div><div class="metric-foot">discovered / advertised / omitted</div></div>
+        <div class="metric"><div class="metric-head">СОБЫТИЯ</div><div class="metric-value" id="harnessEvents">0</div><div class="metric-foot" id="harnessEventsFoot">журнал</div></div>
+        <div class="metric"><div class="metric-head">ОШИБКИ</div><div class="metric-value" id="harnessErrors">0</div><div class="metric-foot" id="harnessErrorsFoot">записей</div></div>
+        <div class="metric"><div class="metric-head">ЖУРНАЛ</div><div class="metric-value metric-label" id="harnessJournal">—</div><div class="metric-foot" id="harnessJournalFoot">источник</div></div>
+      </div>
+      <div class="event-list" id="harnessList"><p class="empty">Нет записей журнала.</p></div>
+    </section>
   </main>
 </div>
 <div class="auth-overlay" id="authOverlay" hidden><div class="auth-modal"><div class="auth-icon">◈</div><h2>Доступ к Cybernova</h2><p>Введите локальный токен из защищённого файла пользователя Vast. Он нужен только для подключения к API панели.</p><form id="authForm"><label for="tokenInput">ACCESS TOKEN</label><input id="tokenInput" type="password" autocomplete="off" spellcheck="false" required placeholder="Локальный токен"><button class="btn btn-primary" type="submit">Подключиться</button></form><div class="auth-help" id="authHelp">Панель слушает только 127.0.0.1; внешний доступ требует SSH-туннеля.</div></div></div>
