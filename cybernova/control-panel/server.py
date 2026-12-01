@@ -154,6 +154,8 @@ def main(argv=None):
     parser.add_argument('--init-token', action='store_true', help='Generate private token file once')
     parser.add_argument('--token-file', type=Path, default=DEFAULT_TOKEN_FILE)
     parser.add_argument('--observer-dir', type=Path, default=Path.home()/'.local/share/cybernova-panel')
+    parser.add_argument('--data-dir', type=Path, default=None,
+                        help='Journal root for the read-only harness block (default: local diagnostics dir)')
     args = parser.parse_args(argv)
     if args.init_token:
         try:
@@ -170,7 +172,7 @@ def main(argv=None):
     try:
         token = 'demo' if args.demo else read_token(args.token_file)
         observer = None if args.demo else Observer(args.observer_dir)
-        server = PanelServer(('127.0.0.1',args.port), token, Paths(), demo=args.demo,
+        server = PanelServer(('127.0.0.1',args.port), token, Paths(diagnostics=args.data_dir), demo=args.demo,
                              enable_start=args.enable_start, observer=observer)
     except (OSError, ValueError) as exc:
         print('Panel startup failed:', type(exc).__name__, str(exc)[:120], file=sys.stderr)

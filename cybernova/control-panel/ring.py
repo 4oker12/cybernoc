@@ -9,6 +9,11 @@ import os
 import subprocess
 from urllib.request import build_opener, ProxyHandler, Request
 
+try:  # read-only diagnostics projection; optional so the panel still starts
+    import diagnostics_reader
+except ImportError:  # pragma: no cover
+    diagnostics_reader = None
+
 SID = re.compile(r'^[0-9a-f]{32}$')
 JOB_ID = re.compile(r'^[0-9a-f]{16}$')
 MODEL = 'brianmatzelle/qwen3-coder-heretic:30b'
@@ -21,6 +26,8 @@ class Paths:
     agent: Path = Path('/workspace/cybernova-agent')
     session_script: Path = Path('/workspace/cybernova-mcp-addon/session_ops.py')
     python: Path = Path('/venv/main/bin/python')
+    # Explicit journal root; None keeps the reader's own local default.
+    diagnostics: Path | None = None
 
 
 def read_json(path: Path, limit: int = 131072):
@@ -171,8 +178,12 @@ def snapshot(paths: Paths, *, demo=False):
       {'id': 'observer', 'name': 'OBSERVER', 'role': 'Логи / доказательства', 'state': 'ready' if ss else 'unknown', 'note': 'Отчёты и события на Vast'},
       {'id': 'decision', 'name': 'DECISION', 'role': 'Анализ результатов', 'state': 'manual', 'note': 'Автоцикл пока не активирован'},
     ]
+    harness = (diagnostics_reader.read_harness(paths.diagnostics)
+               if diagnostics_reader is not None
+               else {'available': False, 'reason': 'reader_unavailable'})
     return {'mode': 'LIVE', 'generated_at': datetime.now(timezone.utc).isoformat(),
             'scope': 'LOCAL_LAB_ONLY', 'ring': ring, 'checks': checks,
+            'harness': harness,
             'sessions': ss, 'jobs': jobs, 'events': agent_events(paths, jobs),
             'summary': {'sessions': len(ss), 'passed': sum(x['passed'] for x in ss),
                         'failed': sum(x['state'] == 'failed' or (x['state'] == 'completed' and not x['passed']) for x in ss),
